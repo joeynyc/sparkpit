@@ -1,4 +1,5 @@
 import { isIPv4 } from "node:net";
+import { DISK_CRITICAL_PCT, DISK_WARN_PCT } from "../shared/disk";
 import { HISTORY_LIMIT } from "../shared/fleet-state";
 import type {
   AlertItem,
@@ -19,7 +20,6 @@ import { planProbe, probeCommand, ProbeError, probeResult } from "./fabric-probe
 import { sampleLocalHost } from "./local-host";
 import { redactSecrets } from "./redact";
 import { readCapped, runSsh, sshCommandArgs } from "./ssh";
-import { isConfiguredNode } from "./targets";
 
 const AGENT_SOURCE = new URL("./agent.py", import.meta.url);
 const TICK_MS = 250;
@@ -30,8 +30,6 @@ const MAX_CONCURRENT_EXECS_PER_NODE = 4;
 const MAX_STREAM_STDERR_BYTES = 4096;
 const SLOW_FIELDS = ["containers", "topProcesses", "ports"] as const satisfies readonly SlowNodeField[];
 
-const DISK_WARN_PCT = 85;
-const DISK_CRITICAL_PCT = 95;
 const GPU_HOT_C = 82;
 const MEMORY_WARN_PCT = 90;
 
@@ -366,8 +364,8 @@ export class FleetCollector {
     return alerts;
   }
 
-  async execOnNode(id: NodeId, command: string, timeoutMs = 20000): Promise<ExecResult> {
-    if (!isConfiguredNode(NODE_IDS, id)) throw new Error("Invalid command target");
+  /** Callers validate `id`: it must be a configured node. */
+  async execOnNode(id: NodeId, command: string, timeoutMs: number): Promise<ExecResult> {
     if (this.activeExecs[id] >= MAX_CONCURRENT_EXECS_PER_NODE) {
       throw new FleetBusyError(
         `${this.nodes[id].label} already has ${MAX_CONCURRENT_EXECS_PER_NODE} commands running`

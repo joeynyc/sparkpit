@@ -3,7 +3,7 @@ import type { FabricProbeResult, NetworkInterfaceMetric, NodeId, ProbePath } fro
 
 type Endpoint = Pick<NetworkInterfaceMetric, "name" | "role" | "ip" | "subnet">;
 
-export interface PlannedPath extends Pick<ProbePath, "kind" | "subnet" | "sourceIface" | "targetIface"> {
+interface PlannedPath extends Pick<ProbePath, "kind" | "subnet" | "sourceIface" | "targetIface"> {
   sourceIp: string;
   targetIp: string;
 }

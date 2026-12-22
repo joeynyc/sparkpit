@@ -4,20 +4,16 @@ import type { HistoryPoint } from "../../shared/types";
 interface SparklineProps {
   values: number[];
   max?: number;
-  min?: number;
   color: string;
   height?: number;
-  fillAlpha?: number;
   unit?: string;
 }
 
 export function Sparkline({
   values,
   max,
-  min = 0,
   color,
   height = 54,
-  fillAlpha = 0.2,
   unit = "",
 }: SparklineProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -55,8 +51,6 @@ export function Sparkline({
 
     const samplePeak = Math.max(...values);
     const peak = Math.max(samplePeak, max ?? 1);
-    const floor = min;
-    const span = Math.max(0.001, peak - floor);
     const padTop = 6;
     const padBottom = 4;
     const usableH = height - padTop - padBottom;
@@ -64,17 +58,15 @@ export function Sparkline({
     const stepX = width / Math.max(1, values.length - 1);
 
     const points = values.map((v, i) => {
-      const clamped = Math.max(floor, Math.min(peak, v));
-      const norm = (clamped - floor) / span;
       return {
         x: i * stepX,
-        y: padTop + (1 - norm) * usableH,
+        y: padTop + (1 - Math.max(0, v) / peak) * usableH,
       };
     });
 
     // Area gradient
     const grad = ctx.createLinearGradient(0, padTop, 0, height);
-    grad.addColorStop(0, hexToRgba(color, fillAlpha));
+    grad.addColorStop(0, hexToRgba(color, 0.2));
     grad.addColorStop(1, hexToRgba(color, 0.01));
 
     ctx.beginPath();
@@ -106,7 +98,7 @@ export function Sparkline({
     ctx.fillStyle = "rgba(152,164,181,0.55)";
     ctx.font = '9.5px "IBM Plex Mono", monospace';
     ctx.fillText(`PK ${samplePeak.toFixed(samplePeak >= 100 ? 0 : 1)}${unit}`, 4, 11);
-  }, [values, max, min, color, height, fillAlpha, unit]);
+  }, [values, max, color, height, unit]);
 
   return (
     <canvas

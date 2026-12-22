@@ -45,8 +45,7 @@ function SshTerminalPane({ node, onSocketChange, onClose }: SshTerminalPaneProps
     term.open(el);
     fit.fit();
 
-    const scheme = window.location.protocol === "https:" ? "wss" : "ws";
-    const ws = new WebSocket(`${scheme}://${window.location.host}/ws/terminal?node=${encodeURIComponent(node.id)}`);
+    const ws = new WebSocket(`ws://${window.location.host}/ws/terminal?node=${encodeURIComponent(node.id)}`);
     setStatus("connecting");
 
     const syncSize = () => {

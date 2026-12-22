@@ -1,3 +1,5 @@
+import { DISK_CRITICAL_PCT, DISK_WARN_PCT } from "../../shared/disk";
+
 export function formatBytes(bytes: number, decimals = 1): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB", "TB", "PB"];
@@ -38,6 +40,13 @@ export function tempColor(tempC: number): string {
   if (tempC >= 70) return "#f59e0b";
   if (tempC >= 55) return "#76b900";
   return "#38bdf8";
+}
+
+/** Matches the severity of the server's disk alerts; `normal` applies below the warning level. */
+export function diskColor(usedPct: number, normal: string): string {
+  if (usedPct >= DISK_CRITICAL_PCT) return "var(--crimson)";
+  if (usedPct >= DISK_WARN_PCT) return "var(--amber)";
+  return normal;
 }
 
 /** Link speed as reported by the kernel, e.g. 200000 Mbps -> "200 GbE". */

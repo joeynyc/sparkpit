@@ -3,6 +3,9 @@ node_modules/
 dist/
 __pycache__/
 
+# Local video projects
+videos/
+
 # Local cluster config (holds your SSH host aliases)
 sparkpit.config.json
 .env

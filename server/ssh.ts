@@ -1,5 +1,5 @@
 /** Largest stdout or stderr kept from one remote command. */
-export const MAX_EXEC_OUTPUT_BYTES = 256 * 1024;
+const MAX_EXEC_OUTPUT_BYTES = 256 * 1024;
 
 // Host keys are verified against the user's known_hosts; BatchMode makes an
 // unknown or changed key fail loudly instead of prompting or being accepted.
@@ -39,7 +39,7 @@ export function sshTerminalArgs(host: string): string[] {
   return ["ssh", "-tt", "-o", "ServerAliveInterval=10", "--", assertSafeSshHost(host)];
 }
 
-export interface CappedText {
+interface CappedText {
   text: string;
   truncated: boolean;
 }
@@ -75,7 +75,7 @@ export async function readCapped(
   return { text: new TextDecoder().decode(Buffer.concat(chunks)), truncated };
 }
 
-export interface SshRunResult {
+interface SshRunResult {
   exitCode: number;
   stdout: string;
   stderr: string;

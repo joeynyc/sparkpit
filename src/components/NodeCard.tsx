@@ -1,5 +1,5 @@
 import type { HistoryPoint, NodeSnapshot } from "../../shared/types";
-import { formatBps, formatBytes, formatDiskBps, formatUptime, tempColor } from "../utils/format";
+import { diskColor, formatBps, formatBytes, formatDiskBps, formatUptime, tempColor } from "../utils/format";
 import { Sparkline } from "./Sparkline";
 import { Cpu, Fan, HardDrive, MemoryStick, Terminal, Thermometer } from "lucide-react";
 
@@ -299,12 +299,7 @@ function NodeMetrics({
                 style={{
                   fontSize: 22,
                   fontWeight: 700,
-                  color:
-                    node.disk.usedPct >= 95
-                      ? "var(--crimson)"
-                      : node.disk.usedPct >= 85
-                        ? "var(--amber)"
-                        : "var(--fg-primary)",
+                  color: diskColor(node.disk.usedPct, "var(--fg-primary)"),
                 }}
               >
                 {node.disk.usedPct.toFixed(1)}%
@@ -318,12 +313,7 @@ function NodeMetrics({
                 className="seg-bar-fill"
                 style={{
                   width: `${Math.min(100, node.disk.usedPct)}%`,
-                  background:
-                    node.disk.usedPct >= 95
-                      ? "var(--crimson)"
-                      : node.disk.usedPct >= 85
-                        ? "var(--amber)"
-                        : node.accent,
+                  background: diskColor(node.disk.usedPct, node.accent),
                 }}
               />
             </div>

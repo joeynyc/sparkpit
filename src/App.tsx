@@ -19,7 +19,7 @@ import { NodeCard } from "./components/NodeCard";
 import { TelemetryChart } from "./components/Sparkline";
 import { WorkloadsView } from "./components/WorkloadsView";
 import { type LinkStatus, useFleet } from "./useFleet";
-import { formatBps, formatBytes, formatGbe } from "./utils/format";
+import { diskColor, formatBps, formatBytes, formatGbe } from "./utils/format";
 
 // xterm.js is most of the bundle; fetch it only when the terminal tab opens.
 const OpsTerminalView = lazy(() => import("./components/OpsTerminalView"));
@@ -165,8 +165,6 @@ function FleetDeck({ fleet, status }: { fleet: FleetStatePayload; status: LinkSt
   const activeMbps = activeLinks.reduce((total, link) => total + link.speedMbps, 0);
   const freeDiskBytes = sum((n) => n.disk.availBytes);
   const worstDiskPct = Math.max(0, ...online.map((n) => n.disk.usedPct));
-  const diskAccent =
-    worstDiskPct >= 95 ? "var(--crimson)" : worstDiskPct >= 85 ? "var(--amber)" : "var(--fg-secondary)";
 
   return (
     <div>
@@ -301,7 +299,7 @@ function FleetDeck({ fleet, status }: { fleet: FleetStatePayload; status: LinkSt
             sub={hasData ? `${gpuProcesses} GPU ${gpuProcesses === 1 ? "PROCESS" : "PROCESSES"}` : coverage}
           />
           <Kpi
-            accent={diskAccent}
+            accent={diskColor(worstDiskPct, "var(--fg-secondary)")}
             label="DISK HEADROOM"
             tag={<HardDrive size={12} />}
             value={hasData ? formatBytes(freeDiskBytes, 1) : "No data"}
