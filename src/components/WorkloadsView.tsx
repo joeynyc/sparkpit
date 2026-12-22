@@ -20,8 +20,6 @@ interface LogDrawer {
 const VISIBLE_PROCESSES = 7;
 const VISIBLE_PORTS = 14;
 
-const ellipsis = { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } as const;
-
 export function WorkloadsView({ nodes }: WorkloadsViewProps) {
   const [filterNode, setFilterNode] = useState<NodeId | null>(null);
   const [onlyRunning, setOnlyRunning] = useState(false);
@@ -84,7 +82,7 @@ export function WorkloadsView({ nodes }: WorkloadsViewProps) {
   ];
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+    <div className="stack">
       {actionError && (
         <div className="notice-error sticky-notice" role="alert">
           <span>{actionError}</span>
@@ -100,12 +98,12 @@ export function WorkloadsView({ nodes }: WorkloadsViewProps) {
           className="panel"
           style={{ borderColor: "var(--spark0)", scrollMarginTop: 66 }}
         >
-          <div className="panel-header" style={{ flexWrap: "wrap" }}>
+          <div className="panel-header">
             <div className="panel-title">
               <FileText size={14} color="var(--spark0)" />
               CONTAINER LOGS · {nodes[logDrawer.nodeId].label} · {logDrawer.name}
             </div>
-            <div style={{ display: "flex", gap: 6 }}>
+            <div className="btn-row tight">
               <button
                 type="button"
                 className="btn btn-sm"
@@ -126,13 +124,13 @@ export function WorkloadsView({ nodes }: WorkloadsViewProps) {
       )}
 
       <div className="panel">
-        <div className="panel-header" style={{ flexWrap: "wrap" }}>
+        <div className="panel-header">
           <div className="panel-title">
             <Box size={14} color="var(--spark0)" />
             DOCKER CONTAINERS
             <span className="nav-badge mono">{rows.length}</span>
           </div>
-          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+          <div className="btn-row">
             {filters.map((f) => (
               <button
                 key={f.id ?? "all"}
@@ -155,7 +153,7 @@ export function WorkloadsView({ nodes }: WorkloadsViewProps) {
           </div>
         </div>
 
-        <div style={{ overflowX: "auto" }}>
+        <div className="table-scroll">
           <table className="data-table">
             <thead>
               <tr>
@@ -165,7 +163,7 @@ export function WorkloadsView({ nodes }: WorkloadsViewProps) {
                 <th>STATE</th>
                 <th>STATUS</th>
                 <th>PORTS</th>
-                <th style={{ textAlign: "right" }}>CONTROL</th>
+                <th className="controls">CONTROL</th>
               </tr>
             </thead>
             <tbody>
@@ -174,17 +172,17 @@ export function WorkloadsView({ nodes }: WorkloadsViewProps) {
                 return (
                   <tr key={`${node.id}-${c.id}`}>
                     <td>
-                      <span style={{ color: node.accent, fontWeight: 600 }}>{node.label}</span>
+                      <span className="strong" style={{ color: node.accent }}>{node.label}</span>
                     </td>
-                    <td style={{ fontWeight: 600 }}>{c.name}</td>
-                    <td style={{ color: "var(--fg-secondary)", maxWidth: 260, ...ellipsis }}>{c.image}</td>
+                    <td className="strong">{c.name}</td>
+                    <td className="secondary ellipsis" style={{ maxWidth: 260 }}>{c.image}</td>
                     <td>
                       <span className={`state-pill ${running ? "running" : "exited"}`}>{c.state}</span>
                     </td>
-                    <td style={{ color: "var(--fg-secondary)" }}>{c.status}</td>
-                    <td style={{ color: "var(--teal)", maxWidth: 220, ...ellipsis }}>{c.ports || "--"}</td>
-                    <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
-                      <div style={{ display: "inline-flex", gap: 5 }}>
+                    <td className="secondary">{c.status}</td>
+                    <td className="ellipsis" style={{ color: "var(--teal)", maxWidth: 220 }}>{c.ports || "--"}</td>
+                    <td className="controls">
+                      <div>
                         <button type="button" className="btn btn-sm" onClick={() => openLogs(node.id, c.name)}>
                           <FileText size={11} /> LOGS
                         </button>
@@ -226,7 +224,7 @@ export function WorkloadsView({ nodes }: WorkloadsViewProps) {
               })}
               {rows.length === 0 && (
                 <tr>
-                  <td colSpan={7} style={{ textAlign: "center", padding: 24, color: "var(--fg-muted)" }}>
+                  <td colSpan={7} className="empty">
                     No containers match the current filter.
                   </td>
                 </tr>
@@ -239,17 +237,15 @@ export function WorkloadsView({ nodes }: WorkloadsViewProps) {
       <div className="fleet-grid">
         {visibleNodes.map((n) => {
           return (
-            <div key={n.id} className="panel" style={{ minWidth: 0 }}>
-              <div className="panel-header" style={{ flexWrap: "wrap" }}>
+            <div key={n.id} className="panel">
+              <div className="panel-header">
                 <div className="panel-title">
                   <Network size={14} color={n.accent} />
                   {n.label} · TOP MEMORY PROCESSES & PORTS
                 </div>
-                <span className="mono" style={{ fontSize: 11, color: "var(--fg-muted)" }}>
-                  {n.ports.length} TCP LISTENERS
-                </span>
+                <span className="mono panel-note">{n.ports.length} TCP LISTENERS</span>
               </div>
-              <div style={{ overflowX: "auto" }}>
+              <div className="table-scroll">
                 <table className="data-table">
                   <thead>
                     <tr>
@@ -264,44 +260,24 @@ export function WorkloadsView({ nodes }: WorkloadsViewProps) {
                     {n.topProcesses.slice(0, VISIBLE_PROCESSES).map((p) => (
                       <tr key={p.pid}>
                         <td style={{ color: n.accent }}>{p.pid}</td>
-                        <td style={{ fontWeight: 600 }}>{p.comm}</td>
+                        <td className="strong">{p.comm}</td>
                         <td>{p.cpuPct.toFixed(1)}%</td>
                         <td>{formatBytes(p.rssBytes, 1)}</td>
-                        <td style={{ color: "var(--fg-secondary)", maxWidth: 250, ...ellipsis }}>{p.args}</td>
+                        <td className="secondary ellipsis" style={{ maxWidth: 250 }}>{p.args}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
 
-              <div
-                style={{
-                  padding: "10px 12px",
-                  borderTop: "1px solid var(--border-hair)",
-                  display: "flex",
-                  flexWrap: "wrap",
-                  gap: 6,
-                }}
-              >
+              <div className="port-list">
                 {n.ports.slice(0, VISIBLE_PORTS).map((p) => (
-                  <span
-                    key={`${p.addr}:${p.port}`}
-                    className="mono"
-                    style={{
-                      fontSize: 10.5,
-                      padding: "3px 7px",
-                      background: "var(--bg-recess)",
-                      border: "1px solid var(--border-hair)",
-                      color: "var(--fg-secondary)",
-                    }}
-                  >
-                    <strong style={{ color: "var(--fg-primary)" }}>:{p.port}</strong> {p.addr} ({p.process})
+                  <span key={`${p.addr}:${p.port}`} className="mono port-chip">
+                    <strong>:{p.port}</strong> {p.addr} ({p.process})
                   </span>
                 ))}
                 {n.ports.length > VISIBLE_PORTS && (
-                  <span className="mono" style={{ fontSize: 10.5, padding: "3px 7px", color: "var(--fg-muted)" }}>
-                    +{n.ports.length - VISIBLE_PORTS} more
-                  </span>
+                  <span className="mono port-more">+{n.ports.length - VISIBLE_PORTS} more</span>
                 )}
               </div>
             </div>

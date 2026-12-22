@@ -66,6 +66,31 @@ body {
   text-transform: uppercase;
 }
 
+/* Locked and connecting screens */
+.splash {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+
+.splash-card {
+  padding: 24px 30px;
+  max-width: 480px;
+}
+
+.splash-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--spark0);
+}
+
+.splash-text {
+  font-size: 12px;
+  color: var(--fg-secondary);
+  margin-top: 8px;
+}
+
 /* Top Command Rail */
 .topbar {
   position: sticky;
@@ -292,6 +317,26 @@ body {
   min-width: 0;
 }
 
+.alert-chip-left svg {
+  flex-shrink: 0;
+}
+
+.alert-title {
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.alert-detail {
+  font-size: 11px;
+  color: var(--fg-secondary);
+}
+
+.alert-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .alert-metric {
   font-family: var(--font-mono);
   font-weight: 600;
@@ -299,6 +344,14 @@ body {
   padding: 2px 7px;
   border: 1px solid currentColor;
   white-space: nowrap;
+}
+
+.alert-chip.critical .alert-metric {
+  color: #fca5a5;
+}
+
+.alert-chip.warn .alert-metric {
+  color: #fcd34d;
 }
 
 /* Fleet Summary Ribbon */
@@ -346,6 +399,12 @@ body {
   color: var(--fg-primary);
 }
 
+.kpi-total {
+  font-size: 13px;
+  color: var(--fg-muted);
+  margin-left: 4px;
+}
+
 .kpi-sub {
   font-family: var(--font-mono);
   font-size: 11px;
@@ -386,6 +445,21 @@ body {
 
 .panel-body {
   padding: 14px;
+}
+
+.panel-note {
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.stack.tight {
+  gap: 10px;
 }
 
 /* Keep a single panel full-width; wider fleets get at most two detail panels per row. */
@@ -447,6 +521,14 @@ body {
   gap: 14px;
 }
 
+.node-offline {
+  padding: 10px 15px;
+  background: var(--crimson-dim);
+  border-bottom: 1px solid rgba(239, 68, 68, 0.35);
+  color: #fca5a5;
+  font-size: 11.5px;
+}
+
 /* Hero Metrics Inside Node Card */
 .node-hero-grid,
 .node-health-grid {
@@ -476,6 +558,44 @@ body {
   letter-spacing: 0.09em;
   text-transform: uppercase;
   color: var(--fg-muted);
+}
+
+.icon-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.box-value {
+  font-size: 11.5px;
+}
+
+.readout-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.readout-unit {
+  font-size: 14px;
+  margin-left: 3px;
+}
+
+.gpu-clock {
+  font-size: 11.5px;
+  color: var(--fg-secondary);
+}
+
+.gpu-temp {
+  margin-left: auto;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.chart-canvas {
+  display: block;
+  width: 100%;
 }
 
 .big-readout {
@@ -508,6 +628,14 @@ body {
   color: var(--fg-primary);
 }
 
+.sub-stats-row.two {
+  grid-template-columns: 1fr 1fr;
+}
+
+.sub-stats-row.two .mini-stat-val {
+  font-size: 11px;
+}
+
 /* Segmented Bar */
 .seg-bar-track {
   height: 10px;
@@ -516,6 +644,26 @@ body {
   display: flex;
   overflow: hidden;
   margin: 8px 0 6px;
+}
+
+.disk-bar {
+  height: 7px;
+}
+
+.disk-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+}
+
+.disk-readout {
+  font-size: 22px;
+  font-weight: 700;
+}
+
+.disk-free {
+  font-size: 11px;
+  color: var(--fg-secondary);
 }
 
 .seg-bar-fill {
@@ -593,6 +741,41 @@ body {
   align-items: center;
   font-family: var(--font-mono);
   font-size: 11px;
+}
+
+.thermal-pill span {
+  font-size: 10px;
+  color: var(--fg-secondary);
+}
+
+.fan-speed {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--fg-secondary);
+}
+
+/* GPU process list */
+.process-box {
+  padding: 8px 11px;
+}
+
+.process-box .telemetry-box-label {
+  margin-bottom: 5px;
+}
+
+.process-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+  font-size: 11px;
+}
+
+.process-row strong {
+  color: #bef264;
+  white-space: nowrap;
 }
 
 /* Fabric links, interface inventory & directed peer probes */
@@ -747,7 +930,7 @@ body {
   color: var(--teal);
 }
 
-.interface-scroll {
+.table-scroll {
   overflow-x: auto;
 }
 
@@ -884,6 +1067,58 @@ body {
   background: rgba(255, 255, 255, 0.025);
 }
 
+.data-table .controls {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.controls > div {
+  display: inline-flex;
+  gap: 5px;
+}
+
+.data-table .empty {
+  text-align: center;
+  padding: 24px;
+  color: var(--fg-muted);
+}
+
+.btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.btn-row.tight {
+  gap: 6px;
+}
+
+.port-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border-hair);
+}
+
+.port-chip,
+.port-more {
+  font-size: 10.5px;
+  padding: 3px 7px;
+  color: var(--fg-muted);
+}
+
+.port-chip {
+  background: var(--bg-recess);
+  border: 1px solid var(--border-hair);
+  color: var(--fg-secondary);
+}
+
+.port-chip strong {
+  color: var(--fg-primary);
+}
+
 .state-pill {
   display: inline-flex;
   align-items: center;
@@ -914,8 +1149,14 @@ body {
   padding: 6px;
 }
 
+.cmd-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .cmd-input {
-  flex: 1;
+  flex: 1 1 220px;
   min-width: 0;
   background: var(--bg-recess);
   border: 1px solid var(--border-strong);
@@ -924,6 +1165,11 @@ body {
   font-size: 12.5px;
   padding: 8px 12px;
   outline: none;
+}
+
+.cmd-input.sm {
+  padding: 5px 10px;
+  font-size: 11.5px;
 }
 
 .cmd-input:focus {
@@ -943,6 +1189,35 @@ body {
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+/* Text helpers. The `td` forms outrank the table's own cell color. */
+.muted {
+  color: var(--fg-muted);
+}
+
+.secondary,
+td.secondary {
+  color: var(--fg-secondary);
+}
+
+.amber,
+td.amber {
+  color: var(--amber);
+}
+
+.strong {
+  font-weight: 600;
+}
+
+.text-sm {
+  font-size: 10.5px;
+}
+
+.ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Responsive */

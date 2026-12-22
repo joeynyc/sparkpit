@@ -195,7 +195,7 @@ function InterfacePanel({ node }: { node: NodeSnapshot }) {
       ) : node.interfaces.length === 0 ? (
         <p className="fabric-note">No interfaces reported.</p>
       ) : (
-        <div className="interface-scroll">
+        <div className="table-scroll">
           <table className="data-table interface-table" aria-label={`${node.label} network interfaces`}>
             <thead>
               <tr>
@@ -288,7 +288,7 @@ function PeerProbe({ nodes, probes }: { nodes: NodeSnapshot[]; probes: ProbeRunn
         )}
       </div>
       {result && result.paths.length > 0 && (
-        <div className="interface-scroll">
+        <div className="table-scroll">
           <table className="data-table interface-table" aria-label={`Probed paths from ${source} to ${target}`}>
             <thead>
               <tr>
@@ -305,7 +305,7 @@ function PeerProbe({ nodes, probes }: { nodes: NodeSnapshot[]; probes: ProbeRunn
                   <th scope="row">{path.kind.toUpperCase()}</th>
                   <td>{path.sourceIface} → {path.targetIface}</td>
                   <td>{path.subnet}</td>
-                  <td style={path.rttMs === null ? { color: "var(--amber)" } : undefined}>{rttText(path)}</td>
+                  <td className={path.rttMs === null ? "amber" : undefined}>{rttText(path)}</td>
                   <td>{path.lossPct === null ? "Not measured" : `${path.lossPct}%`}</td>
                 </tr>
               ))}

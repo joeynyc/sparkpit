@@ -1,25 +1,16 @@
-import {
-  Activity,
-  AlertTriangle,
-  Box,
-  Cpu,
-  HardDrive,
-  Laptop,
-  LayoutDashboard,
-  type LucideIcon,
-  Terminal,
-  X,
-} from "lucide-react";
-import { lazy, type ReactNode, Suspense, useEffect, useRef, useState } from "react";
+import { Activity, Box, Laptop, LayoutDashboard, type LucideIcon, Terminal } from "lucide-react";
+import { lazy, type ReactNode, Suspense, useState } from "react";
 import { fabricLinks } from "../shared/fabric-links";
-import type { FleetStatePayload, HistoryPoint, NodeId, NodeSnapshot } from "../shared/types";
-import { api, errorMessage } from "./api";
+import type { FleetStatePayload, HistoryPoint, NodeId } from "../shared/types";
+import { AlertStrip } from "./components/AlertStrip";
 import { FabricBridge } from "./components/FabricBridge";
 import { NodeCard } from "./components/NodeCard";
-import { TelemetryChart } from "./components/Sparkline";
+import { StorageInspector, useStorageScan } from "./components/StorageInspector";
+import { SummaryRibbon } from "./components/SummaryRibbon";
+import { TelemetryChart } from "./components/TelemetryChart";
 import { WorkloadsView } from "./components/WorkloadsView";
 import { type LinkStatus, useFleet } from "./useFleet";
-import { diskColor, formatBps, formatBytes, formatGbe } from "./utils/format";
+import { formatBytes } from "./utils/format";
 
 // xterm.js is most of the bundle; fetch it only when the terminal tab opens.
 const OpsTerminalView = lazy(() => import("./components/OpsTerminalView"));
@@ -49,12 +40,7 @@ function chartSpecs(memoryTotalGiB: number): ChartSpec[] {
     { title: "GPU UTILIZATION (%)", unit: "%", max: 100, value: (p) => p.gpuUtil },
     { title: "GPU POWER DRAW (W)", unit: "W", max: 70, value: (p) => p.gpuPowerW },
     { title: "FABRIC RX + TX PER NODE (MiB/s)", unit: " MiB/s", value: (p) => p.fabricBps / MIB },
-    {
-      title: "GPU DIE TEMPERATURE (°C)",
-      unit: "°C",
-      max: 95,
-      value: (p) => p.gpuTempC,
-    },
+    { title: "GPU DIE TEMPERATURE (°C)", unit: "°C", max: 95, value: (p) => p.gpuTempC },
     { title: "CPU UTILIZATION (%)", unit: "%", max: 100, value: (p) => p.cpuUtil },
     { title: "MEMORY IN USE (GiB)", unit: " GiB", max: memoryTotalGiB, value: (p) => p.memUsedGb },
   ];
@@ -62,36 +48,11 @@ function chartSpecs(memoryTotalGiB: number): ChartSpec[] {
 
 function Splash({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <div style={{ minHeight: "100vh", display: "grid", placeItems: "center", padding: 24 }}>
-      <div className="panel" style={{ padding: "24px 30px", maxWidth: 480 }}>
-        <div className="display" style={{ fontSize: 16, fontWeight: 700, color: "var(--spark0)" }}>
-          {title}
-        </div>
-        <div className="mono" style={{ fontSize: 12, color: "var(--fg-secondary)", marginTop: 8 }}>
-          {children}
-        </div>
+    <div className="splash">
+      <div className="panel splash-card">
+        <div className="display splash-title">{title}</div>
+        <div className="mono splash-text">{children}</div>
       </div>
-    </div>
-  );
-}
-
-interface KpiProps {
-  accent: string;
-  label: string;
-  tag?: ReactNode;
-  value: ReactNode;
-  sub: ReactNode;
-}
-
-function Kpi({ accent, label, tag, value, sub }: KpiProps) {
-  return (
-    <div className="kpi-tile" style={{ ["--tile-accent" as string]: accent }}>
-      <div className="kpi-label">
-        <span>{label}</span>
-        {tag != null && <span>{tag}</span>}
-      </div>
-      <div className="kpi-value">{value}</div>
-      <div className="kpi-sub">{sub}</div>
     </div>
   );
 }
@@ -122,49 +83,17 @@ export function App() {
 function FleetDeck({ fleet, status }: { fleet: FleetStatePayload; status: LinkStatus }) {
   const [tab, setTab] = useState<TabId>("overview");
   const [terminalNodeId, setTerminalNodeId] = useState<NodeId>();
-  const [storageAudit, setStorageAudit] = useState<{ nodeId: NodeId; output: string; pending: boolean } | null>(null);
-  const inspector = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (storageAudit?.pending) inspector.current?.scrollIntoView({ block: "center" });
-  }, [storageAudit]);
-
-  const inspectStorage = async (nodeId: NodeId) => {
-    const scan = { nodeId, output: "Scanning home directories and Docker disk usage over SSH…", pending: true };
-    setStorageAudit(scan);
-    let output: string;
-    try {
-      const res = await api<{ output: string; timedOut: boolean }>(`/api/storage/analyze?node=${nodeId}`);
-      const note = res.timedOut ? "\n\n[scan timed out; results are partial]" : "";
-      output = (res.output || "(no output)") + note;
-    } catch (err) {
-      output = `Scan failed: ${errorMessage(err)}`;
-    }
-    setStorageAudit((current) => current === scan ? { nodeId, output, pending: false } : current);
-  };
+  const storage = useStorageScan();
 
   const nodes = Object.values(fleet.nodes);
   const online = nodes.filter((node) => node.connected);
   const hasData = online.length > 0;
   const coverage = `${online.length}/${nodes.length} NODES ONLINE`;
-  const sum = (value: (node: NodeSnapshot) => number) =>
-    online.reduce((total, node) => total + value(node), 0);
-  const totalMemBytes = sum((n) => n.memory.totalBytes);
-  const usedMemBytes = sum((n) => n.memory.usedBytes);
-  const gpuAllocBytes = sum((n) => n.memory.gpuAllocatedBytes);
-  const meanGpuUtil = hasData ? sum((n) => n.gpu.utilPct) / online.length : null;
-  const gpuPowerW = sum((n) => n.gpu.powerW);
-  const containerCount = sum((n) => n.containers.length);
-  const runningContainers = sum((n) => n.containers.filter((c) => c.state === "running").length);
-  const gpuProcesses = sum((n) => n.gpu.processes.length);
+  const runningContainers = online.reduce(
+    (total, node) => total + node.containers.filter((c) => c.state === "running").length,
+    0
+  );
   const links = fabricLinks(nodes);
-  const activeLinks = links.filter((link) => link.state === "ACTIVE");
-  // An end with no peer in the fleet can never be active, so it is reported apart from the ratio.
-  const unpairedEnds = links.filter((link) => link.state === "UNPAIRED").length;
-  const fabricFlowBps = links.reduce((total, link) => total + link.flowBps, 0);
-  const activeMbps = activeLinks.reduce((total, link) => total + link.speedMbps, 0);
-  const freeDiskBytes = sum((n) => n.disk.availBytes);
-  const worstDiskPct = Math.max(0, ...online.map((n) => n.disk.usedPct));
 
   return (
     <div>
@@ -202,7 +131,7 @@ function FleetDeck({ fleet, status }: { fleet: FleetStatePayload; status: LinkSt
           >
             <Laptop size={12} color="var(--fg-muted)" />
             <span>{fleet.localHost.hostname}</span>
-            <span style={{ color: "var(--fg-muted)" }}>|</span>
+            <span className="muted">|</span>
             <span>CPU {fleet.localHost.cpuUsagePct.toFixed(0)}%</span>
             <span>
               RAM {formatBytes(fleet.localHost.memUsedBytes, 1)}/
@@ -217,111 +146,11 @@ function FleetDeck({ fleet, status }: { fleet: FleetStatePayload; status: LinkSt
       </header>
 
       <main className="workspace">
-        {fleet.alerts.length > 0 && (
-          <div className="alert-strip">
-            {fleet.alerts.map((a) => (
-              <div key={a.id} className={`alert-chip ${a.severity}`}>
-                <div className="alert-chip-left">
-                  <AlertTriangle
-                    size={15}
-                    color={a.severity === "critical" ? "#f87171" : "#fbbf24"}
-                    style={{ flexShrink: 0 }}
-                  />
-                  <div>
-                    <div className="display" style={{ fontSize: 11.5, fontWeight: 700 }}>
-                      {a.title}
-                    </div>
-                    <div className="mono" style={{ fontSize: 11, color: "var(--fg-secondary)" }}>
-                      {a.detail}
-                    </div>
-                  </div>
-                </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  {a.kind === "disk" && (
-                    <button type="button" className="btn btn-sm" onClick={() => inspectStorage(a.nodeId)}>
-                      ANALYZE DISK
-                    </button>
-                  )}
-                  <span
-                    className="alert-metric"
-                    style={{ color: a.severity === "critical" ? "#fca5a5" : "#fcd34d" }}
-                  >
-                    {a.metric}
-                  </span>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
+        <AlertStrip alerts={fleet.alerts} onInspectStorage={storage.inspect} />
+        <SummaryRibbon online={online} links={links} coverage={coverage} runningContainers={runningContainers} />
 
-        <section className="summary-ribbon">
-          <Kpi
-            accent="var(--spark0)"
-            label="CLUSTER GPU LOAD"
-            tag={<Cpu size={12} />}
-            value={meanGpuUtil === null ? "No data" : `${meanGpuUtil.toFixed(1)}%`}
-            sub={`MEAN · ${coverage}`}
-          />
-          <Kpi
-            accent="var(--spark1)"
-            label="UNIFIED MEMORY"
-            tag={hasData ? formatBytes(totalMemBytes, 0) : undefined}
-            value={hasData ? formatBytes(usedMemBytes, 1) : "No data"}
-            sub={hasData ? `GPU ALLOC ${formatBytes(gpuAllocBytes, 1)}` : coverage}
-          />
-          <Kpi
-            accent="var(--amber)"
-            label="CLUSTER GPU POWER"
-            value={hasData ? `${gpuPowerW.toFixed(1)} W` : "No data"}
-            sub={`SUM · ${coverage}`}
-          />
-          <Kpi
-            accent="var(--teal)"
-            label="FABRIC FLOW"
-            tag={activeLinks.length ? formatGbe(activeMbps) : "NO LINKS"}
-            value={hasData ? formatBps(fabricFlowBps) : "No data"}
-            sub={hasData
-              ? `${activeLinks.length}/${links.length - unpairedEnds} LINKS ACTIVE${unpairedEnds ? ` · ${unpairedEnds} UNPAIRED` : ""}`
-              : coverage}
-          />
-          <Kpi
-            accent="#a78bfa"
-            label="CONTAINERS"
-            tag="DOCKER"
-            value={hasData ? (
-              <>
-                {runningContainers}
-                <span style={{ fontSize: 13, color: "var(--fg-muted)", marginLeft: 4 }}>
-                  / {containerCount}
-                </span>
-              </>
-            ) : "No data"}
-            sub={hasData ? `${gpuProcesses} GPU ${gpuProcesses === 1 ? "PROCESS" : "PROCESSES"}` : coverage}
-          />
-          <Kpi
-            accent={diskColor(worstDiskPct, "var(--fg-secondary)")}
-            label="DISK HEADROOM"
-            tag={<HardDrive size={12} />}
-            value={hasData ? formatBytes(freeDiskBytes, 1) : "No data"}
-            sub={hasData ? `HIGHEST DISK USE ${worstDiskPct.toFixed(0)}%` : coverage}
-          />
-        </section>
-
-        {storageAudit && (
-          <div className="panel" ref={inspector} style={{ borderColor: "var(--amber)" }}>
-            <div className="panel-header">
-              <div className="panel-title">
-                <HardDrive size={14} color="var(--amber)" />
-                STORAGE INSPECTOR · {fleet.nodes[storageAudit.nodeId].label} ({storageAudit.nodeId})
-              </div>
-              <button type="button" className="btn btn-sm" onClick={() => setStorageAudit(null)}>
-                <X size={11} /> CLOSE
-              </button>
-            </div>
-            <div className="panel-body">
-              <pre className="log-pre">{storageAudit.output}</pre>
-            </div>
-          </div>
+        {storage.scan && (
+          <StorageInspector scan={storage.scan} node={fleet.nodes[storage.scan.nodeId]} onClose={storage.close} />
         )}
 
         {tab === "overview" && (
@@ -337,7 +166,7 @@ function FleetDeck({ fleet, status }: { fleet: FleetStatePayload; status: LinkSt
                     setTerminalNodeId(node.id);
                     setTab("ops");
                   }}
-                  onInspectStorage={() => inspectStorage(node.id)}
+                  onInspectStorage={() => storage.inspect(node.id)}
                 />
               ))}
             </div>
@@ -352,9 +181,7 @@ function FleetDeck({ fleet, status }: { fleet: FleetStatePayload; status: LinkSt
               <div key={chart.title} className="panel">
                 <div className="panel-header">
                   <div className="panel-title">{chart.title}</div>
-                  <span className="mono" style={{ fontSize: 11, color: "var(--fg-muted)" }}>
-                    1Hz HISTORY
-                  </span>
+                  <span className="mono panel-note">1Hz HISTORY</span>
                 </div>
                 <div className="panel-body">
                   <TelemetryChart

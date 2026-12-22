@@ -98,16 +98,14 @@ function SshTerminalPane({ node, onSocketChange, onClose }: SshTerminalPaneProps
     status === "live" ? "var(--spark0)" : status === "connecting" ? "var(--amber)" : "var(--crimson)";
 
   return (
-    <div className="panel" style={{ minWidth: 0 }}>
-      <div className="panel-header" style={{ flexWrap: "wrap" }}>
+    <div className="panel">
+      <div className="panel-header">
         <div className="panel-title">
           <TermIcon size={14} color={node.accent} />
           {node.label} · SSH ({node.sshHost})
         </div>
-        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-          <span className="mono" style={{ fontSize: 10.5, color: statusColor }}>
-            ● {status.toUpperCase()}
-          </span>
+        <div className="btn-row">
+          <span className="mono text-sm" style={{ color: statusColor }}>● {status.toUpperCase()}</span>
           <button type="button" className="btn btn-sm" onClick={() => setSession((s) => s + 1)}>
             <RotateCw size={11} /> RECONNECT
           </button>
@@ -196,14 +194,14 @@ export default function OpsTerminalView({ nodes, initialNodeId }: OpsTerminalVie
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+    <div className="stack">
       <div className="panel">
-        <div className="panel-header" style={{ flexWrap: "wrap" }}>
+        <div className="panel-header">
           <div className="panel-title">
             <Radio size={14} color="var(--spark0)" />
             PARALLEL COMMAND RUNNER
           </div>
-          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+          <div className="btn-row tight">
             {nodeIds.length > 1 && (
               <button
                 type="button"
@@ -233,9 +231,9 @@ export default function OpsTerminalView({ nodes, initialNodeId }: OpsTerminalVie
           </div>
         </div>
 
-        <div className="panel-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        <div className="panel-body stack tight">
           <form
-            style={{ display: "flex", flexWrap: "wrap", gap: 8 }}
+            className="cmd-form"
             onSubmit={(ev) => {
               ev.preventDefault();
               void execute(command);
@@ -243,7 +241,6 @@ export default function OpsTerminalView({ nodes, initialNodeId }: OpsTerminalVie
           >
             <input
               className="cmd-input"
-              style={{ minWidth: 0, flexBasis: 220 }}
               aria-label="Command to run on the selected nodes"
               value={command}
               onChange={(e) => setCommand(e.target.value)}
@@ -255,7 +252,7 @@ export default function OpsTerminalView({ nodes, initialNodeId }: OpsTerminalVie
             </button>
           </form>
 
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+          <div className="btn-row tight">
             {PRESET_COMMANDS.map((preset) => (
               <button
                 key={preset.label}
@@ -281,15 +278,12 @@ export default function OpsTerminalView({ nodes, initialNodeId }: OpsTerminalVie
                 const flags = [r.timedOut && "TIMED OUT", r.truncated && "OUTPUT TRUNCATED"].filter(Boolean);
                 const ok = r.exitCode === 0 && flags.length === 0;
                 return (
-                  <div key={r.nodeId} className="telemetry-box" style={{ minWidth: 0 }}>
-                    <div className="telemetry-box-head" style={{ flexWrap: "wrap", gap: 6 }}>
+                  <div key={r.nodeId} className="telemetry-box">
+                    <div className="telemetry-box-head">
                       <span className="telemetry-box-label" style={{ color: nodes[r.nodeId].accent }}>
                         {nodes[r.nodeId].label} ({r.sshHost})
                       </span>
-                      <span
-                        className="mono"
-                        style={{ fontSize: 10.5, color: ok ? "var(--spark0)" : "var(--crimson)" }}
-                      >
+                      <span className="mono text-sm" style={{ color: ok ? "var(--spark0)" : "var(--crimson)" }}>
                         {[`EXIT ${r.exitCode}`, `${r.durationMs}ms`, ...flags].join(" · ")}
                       </span>
                     </div>
@@ -307,17 +301,15 @@ export default function OpsTerminalView({ nodes, initialNodeId }: OpsTerminalVie
       </div>
 
       <div className="panel">
-        <div className="panel-header" style={{ flexWrap: "wrap" }}>
+        <div className="panel-header">
           <div className="panel-title">
             <TermIcon size={14} color="var(--spark1)" />
             INTERACTIVE SSH TERMINALS
           </div>
-          <span className="mono" style={{ fontSize: 11, color: "var(--fg-muted)" }}>
-            {recipients.length}/{paneIds.length} PANES LIVE
-          </span>
+          <span className="mono panel-note">{recipients.length}/{paneIds.length} PANES LIVE</span>
         </div>
-        <div className="panel-body" style={{ display: "grid", gap: 10 }}>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+        <div className="panel-body stack tight">
+          <div className="btn-row tight">
             {nodeIds.map((id) => {
               const open = openIds.includes(id);
               return (
@@ -334,13 +326,13 @@ export default function OpsTerminalView({ nodes, initialNodeId }: OpsTerminalVie
               );
             })}
           </div>
-          <label htmlFor="terminal-broadcast" className="mono" style={{ fontSize: 11, color: "var(--fg-secondary)" }}>
+          <label htmlFor="terminal-broadcast" className="mono panel-note secondary">
             BROADCAST TO: {paneIds.length
               ? paneIds.map((id) => `${nodes[id].label} (${id})`).join(" · ")
               : "NO OPEN TERMINALS"}
           </label>
           <form
-            style={{ display: "flex", flexWrap: "wrap", gap: 8 }}
+            className="cmd-form"
             onSubmit={(ev) => {
               ev.preventDefault();
               broadcast();
@@ -348,8 +340,7 @@ export default function OpsTerminalView({ nodes, initialNodeId }: OpsTerminalVie
           >
             <input
               id="terminal-broadcast"
-              className="cmd-input"
-              style={{ minWidth: 0, flexBasis: 220, padding: "5px 10px", fontSize: 11.5 }}
+              className="cmd-input sm"
               value={syncInput}
               onChange={(e) => setSyncInput(e.target.value)}
               disabled={!allLive}
