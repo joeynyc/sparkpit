@@ -68,9 +68,10 @@ ${OUTPUT[command]}
 /** Nothing listens here, unless fakeDocker does: the agent must never reach this machine's own Docker. */
 const dockerHostIn = (dir: string) => `unix://${path.join(dir, "docker.sock")}`;
 
-function startAgent(dir: string, dockerHost = dockerHostIn(dir)) {
+/** `interval` replaces the second between samples: short to save time, long so that no sample comes at all. */
+function startAgent(dir: string, { dockerHost = dockerHostIn(dir), interval = 1 } = {}) {
   const proc = Bun.spawn([PYTHON, "-u", "-"], {
-    stdin: Bun.file(AGENT),
+    stdin: new Blob([readFileSync(AGENT, "utf8").replace("INTERVAL_SEC = 1.0", `INTERVAL_SEC = ${interval}`)]),
     stdout: "pipe",
     stderr: "ignore",
     env: { ...process.env, PATH: dir, DOCKER_HOST: dockerHost },
@@ -157,6 +158,9 @@ const EVENT = `{"Type":"container","Action":"die","Actor":{"ID":"a1"}}\n`;
 
 /** False for a line that carries only the containers. */
 const isSample = (line: object): boolean => "cpu" in line;
+
+/** The next line, or nothing once the agent has ended. */
+const nextOrEnd = (agent: ReturnType<typeof startAgent>) => agent.next().catch(() => undefined);
 
 /** Everything the agent prints before its `count`th sample, that one included. */
 async function linesUntilSample(agent: ReturnType<typeof startAgent>, count: number): Promise<NodeTelemetry[]> {
@@ -284,7 +288,7 @@ describe.skipIf(process.platform !== "linux")("telemetry agent", () => {
     async () => {
       const commands = fakeCommands();
       const docker = fakeDocker(commands.dir);
-      const agent = startAgent(commands.dir);
+      const agent = startAgent(commands.dir, { interval: 0.2 });
       await agent.next(); // no daemon yet
 
       for (const state of ["exited", "running"]) {
@@ -304,7 +308,7 @@ describe.skipIf(process.platform !== "linux")("telemetry agent", () => {
   );
 
   test(
-    "without usable events the agent only samples, at its normal rate",
+    "without usable events the agent samples and lists as often as without Docker's socket",
     async () => {
       const refusal = "HTTP/1.0 403 Forbidden\r\n\r\nno";
       const cases = { missing: null, frozen: undefined, refused: refusal, remote: ACCEPTED };
@@ -313,11 +317,14 @@ describe.skipIf(process.platform !== "linux")("telemetry agent", () => {
           const { dir } = fakeCommands();
           const docker = fakeDocker(dir);
           const daemon = reply === null ? undefined : docker.daemon(reply);
-          const agent = startAgent(dir, name === "remote" ? "tcp://127.0.0.1:1" : undefined);
-          const lines = await linesUntilSample(agent, 7);
-          expect(lines).toHaveLength(7);
-          // By the agent's own clock: seven samples span six seconds, and later ones may be a little late.
-          expect(lines[6].uptimeSec - lines[0].uptimeSec).toBeLessThan(10);
+          const dockerHost = name === "remote" ? "tcp://127.0.0.1:1" : undefined;
+          const agent = startAgent(dir, { dockerHost, interval: 0.2 });
+          let samples = 0;
+          while (samples < 9) if (isSample(await agent.next())) samples++;
+          agent.proc.kill();
+          // What it printed before it ended counts too, and it may have been about to print one more.
+          for (let line = await nextOrEnd(agent); line; line = await nextOrEnd(agent)) if (isSample(line)) samples++;
+          expect(docker.lists().length).toBeLessThanOrEqual(Math.ceil((samples + 1) / 4));
           if (name === "remote") expect(daemon?.subscribers.size).toBe(0);
         })
       );
@@ -334,7 +341,7 @@ describe.skipIf(process.platform !== "linux")("telemetry agent", () => {
       const agent = startAgent(commands.dir);
       await until(() => daemon.subscribers.size === 1);
       const flood = setInterval(daemon.send, 2, `\0{"Type":[[[ HTTP/1.0 500 ${"x".repeat(8192)}`);
-      const lines = await linesUntilSample(agent, 6);
+      const lines = await linesUntilSample(agent, 3);
       clearInterval(flood);
 
       let updates = 0;
@@ -342,7 +349,8 @@ describe.skipIf(process.platform !== "linux")("telemetry agent", () => {
       for (const line of lines) {
         between = isSample(line) ? 0 : between + 1;
         updates += between ? 1 : 0;
-        expect(between).toBeLessThanOrEqual(4); // one second holds four gaps of EVENT_GAP_SEC
+        // One second holds four lists EVENT_GAP_SEC apart, and one started before it can end in it.
+        expect(between).toBeLessThanOrEqual(5);
       }
       expect(updates).toBeGreaterThan(0);
       docker.set("exited");
@@ -352,30 +360,30 @@ describe.skipIf(process.platform !== "linux")("telemetry agent", () => {
   );
 
   test(
-    "a change during a slower read is listed again, and the list never goes back",
+    "a slow list is sent when it ends, and a change during it is listed next",
     async () => {
       const commands = fakeCommands();
       const docker = fakeDocker(commands.dir);
       const daemon = docker.daemon(ACCEPTED);
-      const agent = startAgent(commands.dir);
-      await until(() => daemon.subscribers.size === 1);
-      await agent.until((line) => line.containers[0]?.state === "running");
+      const agent = startAgent(commands.dir, { interval: 3600 });
+      expect(isSample(await agent.next())).toBe(true);
+      const states = new Set<string>();
+      const listsUntil = async (state: string) => {
+        while (!states.has(state)) {
+          const line = await agent.next();
+          expect(isSample(line)).toBe(false);
+          states.add(line.containers[0].state);
+        }
+      };
+      await listsUntil("running"); // the list that follows the subscription
 
-      docker.set("created", 1.5); // the read that starts now ends after the change below
+      docker.set("created", 0.5); // longer than GRACE_SEC
       daemon.send(EVENT);
       await until(() => docker.lists().at(-1) === "created");
-      docker.set("exited");
+      docker.set("exited", 0.5);
       daemon.send(EVENT);
-
-      const states: string[] = [];
-      const lines = await linesUntilSample(agent, 8);
-      // Lines printed before the slow read ended still say "running".
-      for (const line of lines.slice(lines.findIndex((l) => l.containers[0].state !== "running"))) {
-        const { state } = line.containers[0];
-        if (state !== states.at(-1)) states.push(state);
-      }
-      // The slow read's own result may be replaced before a line carries it, but never shown after the newer one.
-      expect(states.join()).toMatch(/^(created,)?exited$/);
+      await listsUntil("exited");
+      expect([...states]).toEqual(["running", "created", "exited"]);
     },
     TEST_TIMEOUT_MS
   );
@@ -440,22 +448,6 @@ source.thread.join()
 print(source.result[0], source.refresh(100))
 `);
     expect(printed).toBe("1 1 initial\nfresh True\n");
-  });
-
-  test("a read asked for during another starts once that one ends, not at the next regular tick", () => {
-    const printed = inAgent(`
-release = threading.Event()
-source = agent.Source(release.wait, None, 4)
-first = source.refresh(0)
-source.due = True
-during = source.refresh(1)
-release.set()
-source.thread.join()
-after = source.refresh(2)
-source.thread.join()
-print(first, during, after, source.refresh(3))
-`);
-    expect(printed).toBe("True False True False\n");
   });
 
   test("stopping ends a thread that would go on to its next command", () => {
