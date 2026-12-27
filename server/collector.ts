@@ -15,7 +15,7 @@ import type {
   NodeUpdate,
   SlowNodeField,
 } from "../shared/types";
-import { agentLines, MARKER_LINE } from "./agent-stream";
+import { AgentLines, MARKER_LINE } from "./agent-stream";
 import { NODES, NODE_IDS } from "./config";
 import { planProbe, probeCommand, ProbeError, probeResult } from "./fabric-probe";
 import { sampleLocalHost } from "./local-host";
@@ -260,8 +260,9 @@ export class FleetCollector {
 
   private async consumeTelemetry(id: NodeId, stdout: ReadableStream<Uint8Array>): Promise<void> {
     let compressed = false;
-    for await (const lines of agentLines(stdout)) {
-      for (const line of lines) {
+    const input = new AgentLines();
+    for await (const chunk of stdout) {
+      for (const line of input.push(chunk)) {
         if (line === MARKER_LINE) {
           compressed = true;
           continue;

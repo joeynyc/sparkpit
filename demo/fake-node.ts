@@ -15,7 +15,7 @@
  */
 import { appendFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
-import { constants, createDeflate } from "node:zlib";
+import { constants, deflateRawSync } from "node:zlib";
 import type {
   ContainerInfo,
   ListeningPort,
@@ -349,16 +349,20 @@ async function streamTelemetry(): Promise<void> {
   // The control plane closed the stream; the real agent exits the same way.
   process.stdout.on("error", () => process.exit(0));
   const sample = telemetrySource();
-  const deflate = command.endsWith(" deflate") ? createDeflate() : null;
-  if (deflate) {
-    process.stdout.write("\n\0deflate\n");
-    deflate.pipe(process.stdout);
-  }
+  const deflate = command.endsWith(" deflate");
+  if (deflate) process.stdout.write("\n\0deflate\n");
+  const send = (line: string) => {
+    if (!deflate) return void process.stdout.write(line);
+    // Framed as in server/agent.py. Unlike there, no line refers to earlier ones.
+    const frame = deflateRawSync(line, { finishFlush: constants.Z_SYNC_FLUSH });
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(frame.length);
+    process.stdout.write(Buffer.concat([length, frame]));
+  };
   while (!offline()) {
     if (flagged("noise")) process.stdout.write("noise\n");
-    if (flagged("damage")) (deflate ?? process.stdout).write('{"hostname":\n');
-    (deflate ?? process.stdout).write(`${JSON.stringify(sample())}\n`);
-    deflate?.flush(constants.Z_SYNC_FLUSH);
+    if (flagged("damage")) send('{"hostname":\n');
+    send(`${JSON.stringify(sample())}\n`);
     await Bun.sleep(intervalMs);
   }
   console.error(`Connection to ${host} closed by remote host.`);
