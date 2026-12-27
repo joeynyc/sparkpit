@@ -1,5 +1,5 @@
 import { Activity, Box, Laptop, LayoutDashboard, type LucideIcon, Terminal } from "lucide-react";
-import { lazy, type ReactNode, Suspense, useState } from "react";
+import { lazy, type ReactNode, Suspense, useEffect, useState } from "react";
 import { fabricLinks } from "../shared/fabric-links";
 import { hasReading } from "../shared/fleet-state";
 import type { FleetStatePayload, HistoryPoint, NodeId } from "../shared/types";
@@ -17,6 +17,9 @@ import { formatBytes } from "./utils/format";
 const OpsTerminalView = lazy(() => import("./components/OpsTerminalView"));
 
 type TabId = "overview" | "workloads" | "telemetry" | "ops";
+
+/** The usual longest pause between the two clicks of a double click. */
+const DOUBLE_CLICK_MS = 500;
 
 const TABS: { id: TabId; label: string; icon: LucideIcon }[] = [
   { id: "overview", label: "Fleet Deck", icon: LayoutDashboard },
@@ -84,6 +87,23 @@ export function App() {
 function FleetDeck({ fleet, status }: { fleet: FleetStatePayload; status: LinkStatus }) {
   const [tab, setTab] = useState<TabId>("overview");
   const [terminalNodeId, setTerminalNodeId] = useState<NodeId>();
+  // Set once the terminals have loaded. From then on they stay mounted: unmounting would end every shell.
+  const [opsView, setOpsView] = useState<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!opsView) return;
+    if (tab !== "ops") {
+      // Not every browser drops focus from hidden elements, and keys must never reach a shell out of sight.
+      const focused = document.activeElement;
+      if (focused instanceof HTMLElement && opsView.contains(focused)) focused.blur();
+      return;
+    }
+    // The second click of a double click on an SSH button would land in whichever shell is now under the pointer.
+    opsView.style.pointerEvents = "none";
+    const timer = setTimeout(() => {
+      opsView.style.pointerEvents = "";
+    }, DOUBLE_CLICK_MS);
+    return () => clearTimeout(timer);
+  }, [tab, opsView]);
   const storage = useStorageScan();
 
   const nodes = Object.values(fleet.nodes);
@@ -205,9 +225,11 @@ function FleetDeck({ fleet, status }: { fleet: FleetStatePayload; status: LinkSt
           </div>
         )}
 
-        {tab === "ops" && (
+        {(tab === "ops" || opsView) && (
           <Suspense fallback={<div className="panel panel-body mono">Loading terminals...</div>}>
-            <OpsTerminalView nodes={fleet.nodes} initialNodeId={terminalNodeId} />
+            <div ref={setOpsView} hidden={tab !== "ops"}>
+              <OpsTerminalView nodes={fleet.nodes} visible={tab === "ops"} requestedNodeId={terminalNodeId} />
+            </div>
           </Suspense>
         )}
       </main>

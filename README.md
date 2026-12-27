@@ -14,7 +14,7 @@ SparkPit runs on a Mac or Linux computer and reaches each Spark over SSH. Nothin
 - **Get warned early.** Alerts appear when a disk is nearly full, a GPU runs hot, memory is nearly used up, a Spark stops responding or a reading stops updating.
 - **Manage Docker containers.** List the containers on every Spark, read their logs, and start, stop or restart them.
 - **Compare Sparks over time.** Charts cover the last five minutes of GPU load, power, temperature, CPU, memory and link traffic, with one line per Spark.
-- **Run commands.** Send one command to some or all Sparks and read each result side by side, or open a terminal on any Spark.
+- **Run commands.** Send one command to some or all Sparks and read each result side by side, or open a terminal on any Spark. Terminals stay open while you look at other tabs, until you close them or the page.
 
 ## How many Sparks?
 
