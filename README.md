@@ -42,7 +42,7 @@ Open the link it prints (it starts with `http://127.0.0.1:7799/auth`). The demo 
 
 ## What you need
 
-- **A Mac or Linux computer** with [Bun](https://bun.sh) 1.3 or newer. It also uses the `ssh` and `ping` commands, which both systems normally include.
+- **A Mac or Linux computer** with [Bun](https://bun.sh) 1.4 or newer. Bun 1.3 still works, but SparkPit then uses several times more CPU in the background. It also uses the `ssh` and `ping` commands, which both systems normally include.
 - **SSH access to each Spark without typing a password.** If `ssh my-spark-1 hostname` prints the Spark's name without asking you anything, you are set. If you use NVIDIA Sync, the names it created work as they are.
 - **Nothing extra on the Sparks.** SparkPit uses tools that ship with DGX OS (`python3`, `nvidia-smi`, `docker`, `bash`).
 
