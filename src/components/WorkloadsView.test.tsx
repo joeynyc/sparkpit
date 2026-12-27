@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { applyTick } from "../../shared/fleet-state";
 import type { ContainerInfo, FleetStatePayload, FleetTick, NodeSnapshot, NodeUpdate } from "../../shared/types";
+import { ContainerActions } from "../container-actions";
+import { keepRunning, listedContainers } from "./ContainerTable";
 import { needsLongLayout, sameWorkloads, WorkloadsView } from "./WorkloadsView";
 
 const container = (i: number): ContainerInfo => ({
@@ -48,7 +50,7 @@ test("a change to anything the tab shows renders it again", () => {
 
 test("every row of a Spark is in the page, in either layout", () => {
   for (const [count, long] of [[300, false], [301, true]] as const) {
-    const html = renderToStaticMarkup(<WorkloadsView nodes={fleet(count).nodes} />);
+    const html = renderToStaticMarkup(<WorkloadsView nodes={fleet(count).nodes} actions={new ContainerActions()} />);
     expect(html.match(/>app-\d+</g)).toHaveLength(count);
     expect(html.includes("data-table long")).toBe(long);
   }
@@ -56,7 +58,8 @@ test("every row of a Spark is in the page, in either layout", () => {
 
 test("a small fleet shows all its Sparks at once", () => {
   const node = fleet(3).nodes["spark-1"];
-  const html = renderToStaticMarkup(<WorkloadsView nodes={{ "spark-1": node, "spark-2": { ...node, id: "spark-2" } }} />);
+  const nodes = { "spark-1": node, "spark-2": { ...node, id: "spark-2" } };
+  const html = renderToStaticMarkup(<WorkloadsView nodes={nodes} actions={new ContainerActions()} />);
   expect(html.match(/>app-\d+</g)).toHaveLength(6);
 });
 
@@ -74,4 +77,23 @@ test("the layout waits for Sparks that have not reported, and only for those", (
   // Reported, but docker or ps is slow or hung.
   expect(needsLongLayout([spark(200), { ...spark(0), stale: { containers: null } }])).toBeUndefined();
   expect(needsLongLayout([spark(200), { ...spark(0, false), stale: { topProcesses: null } }])).toBe(false);
+});
+
+test("rows are listed by name, so a container that stops keeps its place", () => {
+  const { nodes } = fleet(3);
+  // The order a Spark reports: running first.
+  nodes["spark-1"].containers = [container(0), container(2), { ...container(1), state: "exited" }];
+  const html = renderToStaticMarkup(<WorkloadsView nodes={nodes} actions={new ContainerActions()} />);
+  expect(html.match(/>app-\d+</g)).toEqual([">app-0<", ">app-1<", ">app-2<"]);
+});
+
+test("RUNNING ONLY keeps containers that stopped since, and adds those that started", () => {
+  const node = fleet(0).nodes["spark-1"];
+  const [a, b, c] = [container(0), { ...container(1), state: "exited" }, { ...container(2), state: "exited" }];
+  const before = keepRunning({}, [{ ...node, containers: [a, b, c] }]);
+  const list = [{ ...a, state: "exited" }, b, { ...c, state: "running" }];
+  const after = keepRunning(before, [{ ...node, containers: list }]);
+  expect(listedContainers(list, after["spark-1"]).map(({ id }) => id)).toEqual(["c0", "c2"]);
+  // The same object when nothing started: rendering it again would loop.
+  expect(keepRunning(after, [{ ...node, containers: [] }])).toBe(after);
 });

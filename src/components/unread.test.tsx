@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { NodeSnapshot } from "../../shared/types";
+import { ContainerActions } from "../container-actions";
 import { NodeCard } from "./NodeCard";
 import { SummaryRibbon } from "./SummaryRibbon";
 import { WorkloadsView } from "./WorkloadsView";
@@ -67,7 +68,7 @@ test("the card shows a GPU that was never read as unknown, not as zero", () => {
 
 test("the Workloads tab names the nodes it has no reading from", () => {
   const nodes = { a: node("a"), new: { ...unread, stale: { containers: null, topProcesses: null, ports: null } } };
-  const shown = text(renderToStaticMarkup(<WorkloadsView nodes={nodes} />));
+  const shown = text(renderToStaticMarkup(<WorkloadsView nodes={nodes} actions={new ContainerActions()} />));
   expect(shown).toContain("Containers not read yet: new");
   expect(shown).toContain("-- TCP LISTENERS");
   expect(shown.split("Processes not read yet.")).toHaveLength(2);

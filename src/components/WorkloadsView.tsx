@@ -1,14 +1,17 @@
 import { Box, FileText, Network, RotateCw, X } from "lucide-react";
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { hasReading } from "../../shared/fleet-state";
-import type { ExecResult, NodeId, NodeSnapshot } from "../../shared/types";
-import { api, errorMessage, postJson } from "../api";
+import type { NodeId, NodeSnapshot } from "../../shared/types";
+import { api, errorMessage } from "../api";
+import type { ContainerActions } from "../container-actions";
 import { formatBytes } from "../utils/format";
-import { actionProblem, type Ending, outputText, requestProblem } from "../utils/outcome";
-import { type ContainerAction, ContainerTable, listedContainers } from "./ContainerTable";
+import { type Ending, outputText } from "../utils/outcome";
+import { ContainerTable, type Kept, keepRunning, listedContainers } from "./ContainerTable";
 
 interface WorkloadsViewProps {
   nodes: Record<NodeId, NodeSnapshot>;
+  /** The same object for as long as the tab is shown. */
+  actions: ContainerActions;
 }
 
 interface LogDrawer {
@@ -23,8 +26,8 @@ const VISIBLE_PORTS = 14;
 /** Fleets with more containers than this get the table layout that lets the browser skip off-screen rows. */
 const LONG_LIST = 300;
 
-const countContainers = (nodes: NodeSnapshot[], onlyRunning = false) =>
-  nodes.reduce((total, node) => total + listedContainers(node.containers, onlyRunning).length, 0);
+const countContainers = (nodes: NodeSnapshot[], kept?: Kept) =>
+  nodes.reduce((total, node) => total + listedContainers(node.containers, kept?.[node.id]).length, 0);
 
 /** Whether the fleet needs the long layout; undefined while Sparks that have not reported yet could still decide it. */
 export function needsLongLayout(nodes: NodeSnapshot[]): boolean | undefined {
@@ -104,7 +107,10 @@ const NodeActivity = memo(function NodeActivity({
  * Must cover every node field this tab shows. Of `stale` that is only whether a list was ever read:
  * the ages in it change with every sample.
  */
-export function sameWorkloads(prev: WorkloadsViewProps, next: WorkloadsViewProps): boolean {
+export function sameWorkloads(
+  prev: Pick<WorkloadsViewProps, "nodes">,
+  next: Pick<WorkloadsViewProps, "nodes">
+): boolean {
   const ids = Object.keys(next.nodes);
   return ids.length === Object.keys(prev.nodes).length && ids.every((id) => {
     const a = prev.nodes[id];
@@ -122,11 +128,11 @@ export function sameWorkloads(prev: WorkloadsViewProps, next: WorkloadsViewProps
   });
 }
 
-export const WorkloadsView = memo(function WorkloadsView({ nodes }: WorkloadsViewProps) {
+export const WorkloadsView = memo(function WorkloadsView({ nodes, actions }: WorkloadsViewProps) {
+  const { running, failures } = useSyncExternalStore(actions.subscribe, actions.getState, actions.getState);
   const [filterNode, setFilterNode] = useState<NodeId | null>(null);
-  const [onlyRunning, setOnlyRunning] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [actionError, setActionError] = useState<string | null>(null);
+  // Set while RUNNING ONLY is on.
+  const [kept, setKept] = useState<Kept>();
   const [logDrawer, setLogDrawer] = useState<LogDrawer | null>(null);
   const drawerRef = useRef<HTMLDivElement | null>(null);
   // Settled once, for the whole fleet: columns must not shift under the pointer later.
@@ -140,26 +146,15 @@ export const WorkloadsView = memo(function WorkloadsView({ nodes }: WorkloadsVie
 
   const fleetNodes = Object.values(nodes);
   const visibleNodes = filterNode === null ? fleetNodes : fleetNodes.filter((node) => node.id === filterNode);
-  const rowCount = countContainers(visibleNodes, onlyRunning);
+  const listed = kept && keepRunning(kept, fleetNodes);
+  if (listed !== kept) setKept(listed);
+  const rowCount = countContainers(visibleNodes, listed);
   if (long === undefined) {
     const settled = needsLongLayout(fleetNodes);
     if (settled !== undefined) setLong(settled);
   }
 
   const unread = visibleNodes.filter(containersUnread).map((node) => node.label).join(", ");
-
-  const runAction = useCallback(async (nodeId: NodeId, label: string, name: string, action: ContainerAction) => {
-    setBusy(true);
-    const what = `docker ${action} ${name} on ${label}`;
-    try {
-      const res = await postJson<ExecResult>("/api/containers/action", { nodeId, name, action });
-      setActionError(actionProblem(what, res));
-    } catch (err) {
-      setActionError(requestProblem(what, err));
-    } finally {
-      setBusy(false);
-    }
-  }, []);
 
   const openLogs = useCallback(async (nodeId: NodeId, name: string) => {
     const request: LogDrawer = { nodeId, name, logs: "Fetching docker logs over SSH...", loading: true };
@@ -184,12 +179,16 @@ export const WorkloadsView = memo(function WorkloadsView({ nodes }: WorkloadsVie
 
   return (
     <div className="stack">
-      {actionError && (
-        <div className="notice-error sticky-notice" role="alert">
-          <span>{actionError}</span>
-          <button type="button" className="btn btn-sm" onClick={() => setActionError(null)}>
-            <X size={11} /> DISMISS
-          </button>
+      {Object.keys(failures).length > 0 && (
+        <div className="sticky-notices">
+          {Object.entries(failures).map(([key, text]) => (
+            <div key={key} className="notice-error" role="alert">
+              <span>{text}</span>
+              <button type="button" className="btn btn-sm" onClick={() => actions.dismiss(key)}>
+                <X size={11} /> DISMISS
+              </button>
+            </div>
+          ))}
         </div>
       )}
 
@@ -245,24 +244,25 @@ export const WorkloadsView = memo(function WorkloadsView({ nodes }: WorkloadsVie
             ))}
             <button
               type="button"
-              className={`btn btn-sm ${onlyRunning ? "btn-primary" : ""}`}
-              aria-pressed={onlyRunning}
-              onClick={() => setOnlyRunning((v) => !v)}
+              className={`btn btn-sm ${kept ? "btn-primary" : ""}`}
+              aria-pressed={kept !== undefined}
+              title="Containers that stop stay listed until you switch this off"
+              onClick={() => setKept(kept ? undefined : {})}
             >
-              RUNNING ONLY: {onlyRunning ? "ON" : "OFF"}
+              RUNNING ONLY: {kept ? "ON" : "OFF"}
             </button>
           </div>
         </div>
 
         <ContainerTable
           nodes={visibleNodes}
-          onlyRunning={onlyRunning}
+          kept={listed}
           count={rowCount}
           long={long === true}
           unread={unread}
-          busy={busy}
+          running={running}
           onLogs={openLogs}
-          onAction={runAction}
+          onAction={actions.run}
         />
       </div>
 
