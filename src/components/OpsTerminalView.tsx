@@ -7,6 +7,7 @@ import type { ExecResult, NodeId, NodeSnapshot } from "../../shared/types";
 import { errorMessage, execOnNodes, RefusedError } from "../api";
 import { HeldOutput } from "../utils/held-output";
 import { arriveAtPanes, firstPanes, includeAllOpen, leavePanes, togglePane } from "../utils/panes";
+import { SettledResize } from "../utils/settled-resize";
 import { ExecResultGrid } from "./ExecResultGrid";
 
 type TerminalFrame = { type: "output"; data: string } | { type: "exit"; code: number };
@@ -117,11 +118,17 @@ function SshTerminalPane({ node, visible, requested, onSocketChange, onClose }: 
     const input = term.onData((data) => {
       if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "input", data }));
     });
-    const resizeObserver = new ResizeObserver(syncSize);
+    const resize = new SettledResize(syncSize);
+    const resizeObserver = new ResizeObserver(([entry]) => {
+      // A pane out of sight has no size to take on.
+      if (entry.contentRect.width > 0) resize.change();
+      else resize.cancel();
+    });
     resizeObserver.observe(el);
 
     return () => {
       resizeObserver.disconnect();
+      resize.cancel();
       input.dispose();
       ws.onopen = null;
       ws.onmessage = null;
