@@ -1,9 +1,9 @@
 /** Runs the real agent with fake commands; it reads /proc and /sys, so these need Linux. */
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { NodeTelemetry } from "../shared/types";
+import type { ContainerInfo, NodeTelemetry } from "../shared/types";
 
 const AGENT = path.join(import.meta.dir, "agent.py");
 const PYTHON = Bun.which("python3") ?? "python3";
@@ -65,12 +65,15 @@ ${OUTPUT[command]}
   };
 }
 
-function startAgent(dir: string) {
+/** Nothing listens here, unless fakeDocker does: the agent must never reach this machine's own Docker. */
+const dockerHostIn = (dir: string) => `unix://${path.join(dir, "docker.sock")}`;
+
+function startAgent(dir: string, dockerHost = dockerHostIn(dir)) {
   const proc = Bun.spawn([PYTHON, "-u", "-"], {
     stdin: Bun.file(AGENT),
     stdout: "pipe",
     stderr: "ignore",
-    env: { ...process.env, PATH: dir },
+    env: { ...process.env, PATH: dir, DOCKER_HOST: dockerHost },
   });
   cleanup.push(() => proc.kill("SIGKILL"));
   const reader = proc.stdout.getReader();
@@ -100,6 +103,75 @@ function startAgent(dir: string) {
     },
   };
 }
+
+/** A Docker with one container, "web". Its command reads the state first and prints it after `delaySec`. */
+function fakeDocker(dir: string) {
+  const file = (name: string) => path.join(dir, name);
+  const set = (state: string, delaySec = 0) => {
+    writeFileSync(file("web.new"), `${state} ${delaySec}\n`);
+    renameSync(file("web.new"), file("web")); // so a list never reads half a write
+  };
+  set("running");
+  writeFileSync(
+    file("docker"),
+    `#!/bin/sh
+read -r state delay < "${file("web")}"
+echo "$state" >> "${file("lists")}"
+[ "$delay" = 0 ] || ${Bun.which("sleep")} "$delay"
+printf 'a1\\tweb\\tnginx\\t%s\\tstatus\\t\\n' "$state"
+`
+  );
+  return {
+    set,
+    /** What each run of the command read. */
+    lists: () => (existsSync(file("lists")) ? readFileSync(file("lists"), "utf8").trim().split("\n") : []),
+    /** Listens on the socket. `reply` answers a subscription; without one the daemon is frozen. */
+    daemon(reply?: string) {
+      const subscribers = new Set<Bun.Socket>();
+      rmSync(file("docker.sock"), { force: true });
+      const server = Bun.listen({
+        unix: file("docker.sock"),
+        socket: {
+          data(socket) {
+            if (reply) socket.write(reply);
+            subscribers.add(socket);
+          },
+          close: (socket) => void subscribers.delete(socket),
+        },
+      });
+      const stop = () => server.stop(true);
+      cleanup.push(stop);
+      return {
+        subscribers,
+        stop,
+        send(data: string) {
+          for (const socket of subscribers) socket.write(data);
+        },
+      };
+    },
+  };
+}
+
+const ACCEPTED = "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n";
+const EVENT = `{"Type":"container","Action":"die","Actor":{"ID":"a1"}}\n`;
+
+/** False for a line that carries only the containers. */
+const isSample = (line: object): boolean => "cpu" in line;
+
+/** Everything the agent prints before its `count`th sample, that one included. */
+async function linesUntilSample(agent: ReturnType<typeof startAgent>, count: number): Promise<NodeTelemetry[]> {
+  const lines: NodeTelemetry[] = [];
+  while (count > 0) {
+    const line = await agent.next();
+    lines.push(line);
+    if (isSample(line)) count--;
+  }
+  return lines;
+}
+
+const until = async (check: () => boolean) => {
+  while (!check()) await Bun.sleep(10); // the test's own timeout bounds the wait
+};
 
 const isRunning = (pid: number) => {
   try {
@@ -190,10 +262,130 @@ describe.skipIf(process.platform !== "linux")("telemetry agent", () => {
     TEST_TIMEOUT_MS
   );
 
+  /** Sends events until the agent answers with a list of its own in which the container has this state. */
+  const expectUpdate = async (
+    agent: ReturnType<typeof startAgent>,
+    daemon: { send(data: string): void },
+    state: string
+  ) => {
+    daemon.send(EVENT);
+    const repeat = setInterval(daemon.send, 1000, EVENT); // on a busy machine a list can miss its line
+    try {
+      const update = await agent.until((line) => !isSample(line) && line.containers[0]?.state === state);
+      const web: ContainerInfo = { id: "a1", name: "web", image: "nginx", state, status: "status", ports: "" };
+      expect(update as unknown).toEqual({ containers: [web] });
+    } finally {
+      clearInterval(repeat);
+    }
+  };
+
+  test(
+    "a container change is sent between samples, also after the daemon restarts, and exit ends the subscription",
+    async () => {
+      const commands = fakeCommands();
+      const docker = fakeDocker(commands.dir);
+      const agent = startAgent(commands.dir);
+      await agent.next(); // no daemon yet
+
+      for (const state of ["exited", "running"]) {
+        const daemon = docker.daemon(ACCEPTED);
+        await until(() => daemon.subscribers.size === 1);
+        docker.set(state);
+        await expectUpdate(agent, daemon, state);
+        if (state === "exited") daemon.stop();
+        else {
+          await agent.closeStdout();
+          await agent.proc.exited;
+          await until(() => daemon.subscribers.size === 0);
+        }
+      }
+    },
+    TEST_TIMEOUT_MS
+  );
+
+  test(
+    "without usable events the agent only samples, at its normal rate",
+    async () => {
+      const refusal = "HTTP/1.0 403 Forbidden\r\n\r\nno";
+      const cases = { missing: null, frozen: undefined, refused: refusal, remote: ACCEPTED };
+      await Promise.all(
+        Object.entries(cases).map(async ([name, reply]) => {
+          const { dir } = fakeCommands();
+          const docker = fakeDocker(dir);
+          const daemon = reply === null ? undefined : docker.daemon(reply);
+          const agent = startAgent(dir, name === "remote" ? "tcp://127.0.0.1:1" : undefined);
+          const lines = await linesUntilSample(agent, 7);
+          expect(lines).toHaveLength(7);
+          // By the agent's own clock: seven samples span six seconds, and later ones may be a little late.
+          expect(lines[6].uptimeSec - lines[0].uptimeSec).toBeLessThan(10);
+          if (name === "remote") expect(daemon?.subscribers.size).toBe(0);
+        })
+      );
+    },
+    TEST_TIMEOUT_MS
+  );
+
+  test(
+    "a flood of garbage events is capped, does not stop the samples, and the last change still arrives",
+    async () => {
+      const commands = fakeCommands();
+      const docker = fakeDocker(commands.dir);
+      const daemon = docker.daemon(ACCEPTED);
+      const agent = startAgent(commands.dir);
+      await until(() => daemon.subscribers.size === 1);
+      const flood = setInterval(daemon.send, 2, `\0{"Type":[[[ HTTP/1.0 500 ${"x".repeat(8192)}`);
+      const lines = await linesUntilSample(agent, 6);
+      clearInterval(flood);
+
+      let updates = 0;
+      let between = 0;
+      for (const line of lines) {
+        between = isSample(line) ? 0 : between + 1;
+        updates += between ? 1 : 0;
+        expect(between).toBeLessThanOrEqual(4); // one second holds four gaps of EVENT_GAP_SEC
+      }
+      expect(updates).toBeGreaterThan(0);
+      docker.set("exited");
+      await expectUpdate(agent, daemon, "exited");
+    },
+    TEST_TIMEOUT_MS
+  );
+
+  test(
+    "a change during a slower read is listed again, and the list never goes back",
+    async () => {
+      const commands = fakeCommands();
+      const docker = fakeDocker(commands.dir);
+      const daemon = docker.daemon(ACCEPTED);
+      const agent = startAgent(commands.dir);
+      await until(() => daemon.subscribers.size === 1);
+      await agent.until((line) => line.containers[0]?.state === "running");
+
+      docker.set("created", 1.5); // the read that starts now ends after the change below
+      daemon.send(EVENT);
+      await until(() => docker.lists().at(-1) === "created");
+      docker.set("exited");
+      daemon.send(EVENT);
+
+      const states: string[] = [];
+      const lines = await linesUntilSample(agent, 8);
+      // Lines printed before the slow read ended still say "running".
+      for (const line of lines.slice(lines.findIndex((l) => l.containers[0].state !== "running"))) {
+        const { state } = line.containers[0];
+        if (state !== states.at(-1)) states.push(state);
+      }
+      // The slow read's own result may be replaced before a line carries it, but never shown after the newer one.
+      expect(states.join()).toMatch(/^(created,)?exited$/);
+    },
+    TEST_TIMEOUT_MS
+  );
+
   /** What a Python script prints after importing the agent as a module. */
   const inAgent = (script: string, PATH = process.env.PATH): string => {
     const preamble = "import sys, threading\nsys.dont_write_bytecode = True\nsys.path.insert(0, sys.argv[1])\nimport agent\n";
-    const run = Bun.spawnSync([PYTHON, "-c", preamble + script, import.meta.dir], { env: { ...process.env, PATH } });
+    const run = Bun.spawnSync([PYTHON, "-c", preamble + script, import.meta.dir], {
+      env: { ...process.env, PATH, DOCKER_HOST: "unix:///nonexistent" },
+    });
     expect(run.stderr.toString()).toBe("");
     return run.stdout.toString();
   };
@@ -202,10 +394,10 @@ describe.skipIf(process.platform !== "linux")("telemetry agent", () => {
     const commands = fakeCommands({ docker: "slow", "nvidia-smi": "slow", ip: "slow" });
     const printed = inAgent(
       `
-import time, types
-def one_sample(seconds):
+import types
+def one_sample(*args):
     raise KeyboardInterrupt
-agent.time = types.SimpleNamespace(monotonic=time.monotonic, sleep=one_sample)
+agent.select = types.SimpleNamespace(select=one_sample)
 agent.FIRST_GRACE_SEC = 30  # so a busy test machine is not a failure; the wait ends with the last command
 try:
     agent.main()
@@ -248,6 +440,22 @@ source.thread.join()
 print(source.result[0], source.refresh(100))
 `);
     expect(printed).toBe("1 1 initial\nfresh True\n");
+  });
+
+  test("a read asked for during another starts once that one ends, not at the next regular tick", () => {
+    const printed = inAgent(`
+release = threading.Event()
+source = agent.Source(release.wait, None, 4)
+first = source.refresh(0)
+source.due = True
+during = source.refresh(1)
+release.set()
+source.thread.join()
+after = source.refresh(2)
+source.thread.join()
+print(first, during, after, source.refresh(3))
+`);
+    expect(printed).toBe("True False True False\n");
   });
 
   test("stopping ends a thread that would go on to its next command", () => {

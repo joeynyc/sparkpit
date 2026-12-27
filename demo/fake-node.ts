@@ -9,6 +9,7 @@
  *   FAKE_INTERVAL_MS  telemetry period (default 1000)
  *   FAKE_STATE_DIR    optional; a file `drop-<host>` there takes that node offline,
  *                     `stale-<host>` holds the `stale` JSON its samples carry,
+ *                     `lines-<host>` holds lines it sends instead of samples,
  *                     and every one-shot command is recorded in `commands.log`
  */
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
@@ -50,13 +51,14 @@ const index = Number(/\d+$/.exec(host)?.[0] ?? 0) - 1;
 const hostname = `spark-0${index + 1}`;
 
 const offline = () => !!stateDir && existsSync(join(stateDir, `drop-${host}`));
-const staleSources = (): NodeTelemetry["stale"] => {
+const stateFile = (name: string): string | undefined => {
   try {
-    return stateDir ? JSON.parse(readFileSync(join(stateDir, `stale-${host}`), "utf8")) : undefined;
+    return stateDir ? readFileSync(join(stateDir, `${name}-${host}`), "utf8") : undefined;
   } catch {
     return undefined; // no such file
   }
 };
+const staleSources = (): NodeTelemetry["stale"] => JSON.parse(stateFile("stale") || "{}");
 
 // --- Deterministic noise ------------------------------------------------------
 
@@ -348,7 +350,7 @@ async function streamTelemetry(): Promise<void> {
   process.stdout.on("error", () => process.exit(0));
   const sample = telemetrySource();
   while (!offline()) {
-    process.stdout.write(`${JSON.stringify(sample())}\n`);
+    process.stdout.write(stateFile("lines") || `${JSON.stringify(sample())}\n`);
     await Bun.sleep(intervalMs);
   }
   console.error(`Connection to ${host} closed by remote host.`);
