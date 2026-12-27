@@ -1,5 +1,6 @@
 import { Box, FileText, Network, Play, RotateCw, Square, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { hasReading } from "../../shared/fleet-state";
 import type { ExecResult, NodeId, NodeSnapshot } from "../../shared/types";
 import { api, errorMessage, postJson } from "../api";
 import { formatBytes } from "../utils/format";
@@ -41,6 +42,8 @@ export function WorkloadsView({ nodes }: WorkloadsViewProps) {
       .filter((c) => !onlyRunning || c.state === "running")
       .map((container) => ({ node, container }))
   );
+
+  const unread = visibleNodes.filter((node) => node.connected && !hasReading(node, "containers"));
 
   const runAction = async (nodeId: NodeId, name: string, action: ContainerAction) => {
     setBusy(true);
@@ -222,10 +225,12 @@ export function WorkloadsView({ nodes }: WorkloadsViewProps) {
                   </tr>
                 );
               })}
-              {rows.length === 0 && (
+              {(rows.length === 0 || unread.length > 0) && (
                 <tr>
                   <td colSpan={7} className="empty">
-                    No containers match the current filter.
+                    {unread.length > 0
+                      ? `Containers not read yet: ${unread.map((node) => node.label).join(", ")}`
+                      : "No containers match the current filter."}
                   </td>
                 </tr>
               )}
@@ -243,7 +248,7 @@ export function WorkloadsView({ nodes }: WorkloadsViewProps) {
                   <Network size={14} color={n.accent} />
                   {n.label} · TOP MEMORY PROCESSES & PORTS
                 </div>
-                <span className="mono panel-note">{n.ports.length} TCP LISTENERS</span>
+                <span className="mono panel-note">{hasReading(n, "ports") ? n.ports.length : "--"} TCP LISTENERS</span>
               </div>
               <div className="table-scroll">
                 <table className="data-table">
@@ -266,6 +271,11 @@ export function WorkloadsView({ nodes }: WorkloadsViewProps) {
                         <td className="secondary ellipsis" style={{ maxWidth: 250 }}>{p.args}</td>
                       </tr>
                     ))}
+                    {!hasReading(n, "topProcesses") && (
+                      <tr>
+                        <td colSpan={5} className="empty">Processes not read yet.</td>
+                      </tr>
+                    )}
                   </tbody>
                 </table>
               </div>

@@ -1,6 +1,7 @@
 import { Activity, Box, Laptop, LayoutDashboard, type LucideIcon, Terminal } from "lucide-react";
 import { lazy, type ReactNode, Suspense, useState } from "react";
 import { fabricLinks } from "../shared/fabric-links";
+import { hasReading } from "../shared/fleet-state";
 import type { FleetStatePayload, HistoryPoint, NodeId } from "../shared/types";
 import { AlertStrip } from "./components/AlertStrip";
 import { FabricBridge } from "./components/FabricBridge";
@@ -32,15 +33,15 @@ interface ChartSpec {
   unit: string;
   /** Lower bound for the top of the axis; the chart grows past it if the data does. */
   max?: number;
-  value: (point: HistoryPoint) => number;
+  value: (point: HistoryPoint) => number | null;
 }
 
 function chartSpecs(memoryTotalGiB: number): ChartSpec[] {
   return [
-    { title: "GPU UTILIZATION (%)", unit: "%", max: 100, value: (p) => p.gpuUtil },
-    { title: "GPU POWER DRAW (W)", unit: "W", max: 70, value: (p) => p.gpuPowerW },
+    { title: "GPU UTILIZATION (%)", unit: "%", max: 100, value: (p) => (p.gpuMissing ? null : p.gpuUtil) },
+    { title: "GPU POWER DRAW (W)", unit: "W", max: 70, value: (p) => (p.gpuMissing ? null : p.gpuPowerW) },
     { title: "FABRIC RX + TX PER NODE (MiB/s)", unit: " MiB/s", value: (p) => p.fabricBps / MIB },
-    { title: "GPU DIE TEMPERATURE (°C)", unit: "°C", max: 95, value: (p) => p.gpuTempC },
+    { title: "GPU DIE TEMPERATURE (°C)", unit: "°C", max: 95, value: (p) => (p.gpuMissing ? null : p.gpuTempC) },
     { title: "CPU UTILIZATION (%)", unit: "%", max: 100, value: (p) => p.cpuUtil },
     { title: "MEMORY IN USE (GiB)", unit: " GiB", max: memoryTotalGiB, value: (p) => p.memUsedGb },
   ];
@@ -93,6 +94,7 @@ function FleetDeck({ fleet, status }: { fleet: FleetStatePayload; status: LinkSt
     (total, node) => total + node.containers.filter((c) => c.state === "running").length,
     0
   );
+  const dockerNodes = online.filter((node) => hasReading(node, "containers")).length;
   const links = fabricLinks(nodes);
 
   return (
@@ -119,7 +121,7 @@ function FleetDeck({ fleet, status }: { fleet: FleetStatePayload; status: LinkSt
               }}
             >
               <Icon size={13} /> {label}
-              {id === "workloads" && <span className="nav-badge">{hasData ? runningContainers : "—"}</span>}
+              {id === "workloads" && <span className="nav-badge">{dockerNodes === 0 ? "—" : `${runningContainers}${dockerNodes < online.length ? "+" : ""}`}</span>}
             </button>
           ))}
         </nav>

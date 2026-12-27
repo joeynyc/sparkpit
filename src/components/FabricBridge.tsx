@@ -1,6 +1,7 @@
 import { Activity, Network, RefreshCw, Zap } from "lucide-react";
 import { useState } from "react";
 import { directionBps, type FabricLink, type FabricLinkEnd } from "../../shared/fabric-links";
+import { hasReading } from "../../shared/fleet-state";
 import type { FabricProbeResult, NodeId, NodeSnapshot, ProbePath } from "../../shared/types";
 import { errorMessage, postJson } from "../api";
 import { formatBps, formatBytes, formatGbe } from "../utils/format";
@@ -193,7 +194,7 @@ function InterfacePanel({ node }: { node: NodeSnapshot }) {
       {!node.connected ? (
         <p className="fabric-note">Node offline. No live interface data.</p>
       ) : node.interfaces.length === 0 ? (
-        <p className="fabric-note">No interfaces reported.</p>
+        <p className="fabric-note">{hasReading(node, "interfaces") ? "No interfaces reported." : "Interfaces not read yet."}</p>
       ) : (
         <div className="table-scroll">
           <table className="data-table interface-table" aria-label={`${node.label} network interfaces`}>

@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { gunzipSync, inflateRawSync, constants as zlib } from "node:zlib";
 import { applyTick } from "../shared/fleet-state";
-import type { ExecResult, FabricProbeResult, FleetStatePayload, NodeId, ServerMessage } from "../shared/types";
+import type { ExecResult, FabricProbeResult, FleetStatePayload, NodeId, NodeTelemetry, ServerMessage } from "../shared/types";
 
 const REPO = path.resolve(import.meta.dir, "..");
 const TOKEN = "fleet-integration-test-token-0123456789";
@@ -66,15 +66,19 @@ const offlineNodes = (state: FleetStatePayload) =>
 const connectedNodes = (state: FleetStatePayload) =>
   Object.values(state.nodes).filter((node) => node.connected).map((node) => node.id);
 
-/**
- * Starts the server on a free port with `size` fake nodes and waits until all of them report.
- * With `dist`, a copy of the server runs next to those built files instead of the repo's own build.
- */
+interface FleetOptions {
+  /** Built files. A copy of the server then runs next to them instead of the repo's own build. */
+  dist?: Record<string, string>;
+  /** `stale` JSON the first node's samples carry from the start. */
+  stale?: NodeTelemetry["stale"];
+}
+
+/** Starts the server on a free port with `size` fake nodes and waits until all of them report. */
 async function startFleet(
   size: number,
   topology: "ring" | "mesh" | "switch",
   intervalMs = 200,
-  dist?: Record<string, string>
+  { dist, stale }: FleetOptions = {}
 ): Promise<Fleet> {
   const stateDir = mkdtempSync(path.join(tmpdir(), "sparkpit-fleet-"));
   if (dist) {
@@ -85,6 +89,7 @@ async function startFleet(
       writeFileSync(file, content);
     }
   }
+  if (stale) writeFileSync(path.join(stateDir, "stale-demo-spark-1"), JSON.stringify(stale));
   const port = freePort();
   const ids = Array.from({ length: size }, (_, i) => `spark-${i}`);
   const hosts = ids.map((_, i) => `demo-spark-${i + 1}`);
@@ -291,6 +296,58 @@ test(
 );
 
 test(
+  "readings that are not current raise an alert that clears when they recover",
+  async () => {
+    const fleet = await startFleet(1, "ring");
+    const staleFile = path.join(fleet.stateDir, `stale-${fleet.hosts[0]}`);
+    const staleAlert = (state: FleetStatePayload) => state.alerts.find((alert) => alert.kind === "stale");
+    const healthy = await fleet.state();
+    expect(staleAlert(healthy)).toBeUndefined();
+    expect(healthy.history["spark-0"].some((point) => point.gpuMissing)).toBe(false);
+
+    writeFileSync(staleFile, JSON.stringify({ gpu: null, containers: 12 }));
+    const stale = await until("the stale alert", async () => {
+      const state = await fleet.state();
+      return staleAlert(state) && state;
+    });
+    expect(staleAlert(stale)).toMatchObject({
+      severity: "warn",
+      nodeId: "spark-0",
+      detail: "GPU: no data yet · Containers: 12 s old",
+    });
+    expect(stale.nodes["spark-0"].connected).toBe(true);
+    expect(stale.history["spark-0"].at(-1)?.gpuMissing).toBe(true);
+
+    rmSync(staleFile);
+    const recovered = await until("the alert to clear", async () => {
+      const state = await fleet.state();
+      return !staleAlert(state) && state;
+    });
+    expect(recovered.nodes["spark-0"].stale).toEqual({});
+  },
+  TEST_TIMEOUT_MS
+);
+
+test(
+  "the automatic probe of a pair waits until both nodes' interfaces were read",
+  async () => {
+    const fleet = await startFleet(2, "ring", 200, { stale: { interfaces: null } });
+    // Both nodes are connected here. A real delay: the expectation is that nothing happens.
+    await Bun.sleep(1500);
+    expect(fleet.received("ping")).toEqual([]);
+
+    rmSync(path.join(fleet.stateDir, "stale-demo-spark-1"));
+    const probed = await until("the automatic probe", async () => {
+      const state = await fleet.state();
+      return state.probes.length > 0 && state;
+    });
+    expect(probed.probes).toMatchObject([{ source: "spark-0", target: "spark-1" }]);
+    expect(probed.probes[0].paths).toHaveLength(3);
+  },
+  TEST_TIMEOUT_MS
+);
+
+test(
   "does not emit unchanged quarter-second ticks at a slower simulator cadence",
   async () => {
     const fleet = await startFleet(1, "ring", 1500);
@@ -475,11 +532,12 @@ test(
   async () => {
     const page = '<!doctype html><script type="module" src="/assets/index-abc123.js"></script>';
     const script = "console.log('sparkpit');\n".repeat(200);
-    const fleet = await startFleet(1, "ring", 200, {
+    const dist = {
       "index.html": page,
       "assets/index-abc123.js": script,
       "assets/font-abc123.woff2": "font bytes",
-    });
+    };
+    const fleet = await startFleet(1, "ring", 200, { dist });
     const get = async (route: string, headers: Record<string, string> = {}, cookie = `sparkpit_${fleet.port}=${TOKEN}`) => {
       const res = await fetch(`http://127.0.0.1:${fleet.port}${route}`, {
         headers: { "Accept-Encoding": "identity", Cookie: cookie, ...headers },

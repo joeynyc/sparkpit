@@ -1,7 +1,8 @@
 import { Cpu, HardDrive } from "lucide-react";
 import type { ReactNode } from "react";
 import type { FabricLink } from "../../shared/fabric-links";
-import type { NodeSnapshot } from "../../shared/types";
+import { hasReading } from "../../shared/fleet-state";
+import type { AgentSource, NodeSnapshot } from "../../shared/types";
 import { diskColor, formatBps, formatBytes, formatGbe } from "../utils/format";
 
 interface KpiProps {
@@ -26,7 +27,7 @@ function Kpi({ accent, label, tag, value, sub }: KpiProps) {
 }
 
 interface SummaryRibbonProps {
-  /** Connected nodes only; totals never include a node's last-known values. */
+  /** Connected nodes only; totals never include an offline node's last-known values or a value never read. */
   online: NodeSnapshot[];
   links: FabricLink[];
   coverage: string;
@@ -35,9 +36,18 @@ interface SummaryRibbonProps {
 
 export function SummaryRibbon({ online, links, coverage, runningContainers }: SummaryRibbonProps) {
   const hasData = online.length > 0;
-  const sum = (value: (node: NodeSnapshot) => number) =>
-    online.reduce((total, node) => total + value(node), 0);
-  const gpuProcesses = sum((n) => n.gpu.processes.length);
+  const sum = (value: (node: NodeSnapshot) => number, from = online) =>
+    from.reduce((total, node) => total + value(node), 0);
+  const withReading = (source: AgentSource) => online.filter((node) => hasReading(node, source));
+  const gpuNodes = withReading("gpu");
+  const dockerNodes = withReading("containers");
+  const networkNodes = withReading("interfaces");
+  /** Says so when a total leaves out connected nodes. */
+  const covering = (nodes: NodeSnapshot[]) =>
+    nodes.length === online.length ? coverage : `${nodes.length}/${online.length} NODES REPORTING`;
+  /** The same note, for a line that already says something else. */
+  const partial = (nodes: NodeSnapshot[]) => (nodes.length === online.length ? "" : ` · ${covering(nodes)}`);
+  const gpuProcesses = sum((n) => n.gpu.processes.length, gpuNodes);
   const activeLinks = links.filter((link) => link.state === "ACTIVE");
   // An end with no peer in the fleet can never be active, so it is reported apart from the ratio.
   const unpairedEnds = links.filter((link) => link.state === "UNPAIRED").length;
@@ -51,42 +61,45 @@ export function SummaryRibbon({ online, links, coverage, runningContainers }: Su
         accent="var(--spark0)"
         label="CLUSTER GPU LOAD"
         tag={<Cpu size={12} />}
-        value={hasData ? `${(sum((n) => n.gpu.utilPct) / online.length).toFixed(1)}%` : "No data"}
-        sub={`MEAN · ${coverage}`}
+        value={gpuNodes.length ? `${(sum((n) => n.gpu.utilPct, gpuNodes) / gpuNodes.length).toFixed(1)}%` : "No data"}
+        sub={`MEAN · ${covering(gpuNodes)}`}
       />
       <Kpi
         accent="var(--spark1)"
         label="UNIFIED MEMORY"
         tag={hasData ? formatBytes(sum((n) => n.memory.totalBytes), 0) : undefined}
         value={hasData ? formatBytes(sum((n) => n.memory.usedBytes), 1) : "No data"}
-        sub={hasData ? `GPU ALLOC ${formatBytes(sum((n) => n.memory.gpuAllocatedBytes), 1)}` : coverage}
+        sub={gpuNodes.length ? `GPU ALLOC ${formatBytes(sum((n) => n.memory.gpuAllocatedBytes, gpuNodes), 1)}${partial(gpuNodes)}` : covering(gpuNodes)}
       />
       <Kpi
         accent="var(--amber)"
         label="CLUSTER GPU POWER"
-        value={hasData ? `${sum((n) => n.gpu.powerW).toFixed(1)} W` : "No data"}
-        sub={`SUM · ${coverage}`}
+        value={gpuNodes.length ? `${sum((n) => n.gpu.powerW, gpuNodes).toFixed(1)} W` : "No data"}
+        sub={`SUM · ${covering(gpuNodes)}`}
       />
       <Kpi
         accent="var(--teal)"
         label="FABRIC FLOW"
-        tag={activeLinks.length ? formatGbe(activeMbps) : "NO LINKS"}
-        value={hasData ? formatBps(fabricFlowBps) : "No data"}
-        sub={hasData
+        tag={activeLinks.length ? formatGbe(activeMbps) : networkNodes.length === online.length && "NO LINKS"}
+        value={networkNodes.length ? formatBps(fabricFlowBps) : "No data"}
+        // A link's peer may only be unread, so the link counts wait for every node.
+        sub={hasData && networkNodes.length === online.length
           ? `${activeLinks.length}/${links.length - unpairedEnds} LINKS ACTIVE${unpairedEnds ? ` · ${unpairedEnds} UNPAIRED` : ""}`
-          : coverage}
+          : covering(networkNodes)}
       />
       <Kpi
         accent="#a78bfa"
         label="CONTAINERS"
         tag="DOCKER"
-        value={hasData ? (
+        value={dockerNodes.length ? (
           <>
             {runningContainers}
-            <span className="kpi-total">/ {sum((n) => n.containers.length)}</span>
+            <span className="kpi-total">/ {sum((n) => n.containers.length, dockerNodes)}</span>
           </>
         ) : "No data"}
-        sub={hasData ? `${gpuProcesses} GPU ${gpuProcesses === 1 ? "PROCESS" : "PROCESSES"}` : coverage}
+        sub={dockerNodes.length < online.length || !gpuNodes.length
+          ? covering(dockerNodes)
+          : `${gpuProcesses} GPU ${gpuProcesses === 1 ? "PROCESS" : "PROCESSES"}${partial(gpuNodes)}`}
       />
       <Kpi
         accent={diskColor(worstDiskPct, "var(--fg-secondary)")}

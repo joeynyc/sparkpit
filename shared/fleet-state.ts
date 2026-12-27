@@ -1,7 +1,12 @@
-import type { FleetStatePayload, FleetTick, HistoryPoint, NodeId } from "./types";
+import type { AgentSource, FleetStatePayload, FleetTick, HistoryPoint, NodeId, NodeSnapshot } from "./types";
 
 /** Rolling window kept per node: five minutes at one sample per second. */
 export const HISTORY_LIMIT = 300;
+
+/** False while the node's values from this source are placeholders, not readings. */
+export function hasReading(node: Pick<NodeSnapshot, "stale">, source: AgentSource): boolean {
+  return node.stale?.[source] !== null;
+}
 
 /** Folds a tick into the previous state, appending its points and trimming to the window. */
 export function applyTick(

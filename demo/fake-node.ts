@@ -8,9 +8,10 @@
  *   FAKE_TOPOLOGY     ring (default), mesh or switch
  *   FAKE_INTERVAL_MS  telemetry period (default 1000)
  *   FAKE_STATE_DIR    optional; a file `drop-<host>` there takes that node offline,
+ *                     `stale-<host>` holds the `stale` JSON its samples carry,
  *                     and every one-shot command is recorded in `commands.log`
  */
-import { appendFileSync, existsSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type {
   ContainerInfo,
@@ -49,6 +50,13 @@ const index = Number(/\d+$/.exec(host)?.[0] ?? 0) - 1;
 const hostname = `spark-0${index + 1}`;
 
 const offline = () => !!stateDir && existsSync(join(stateDir, `drop-${host}`));
+const staleSources = (): NodeTelemetry["stale"] => {
+  try {
+    return stateDir ? JSON.parse(readFileSync(join(stateDir, `stale-${host}`), "utf8")) : undefined;
+  } catch {
+    return undefined; // no such file
+  }
+};
 
 // --- Deterministic noise ------------------------------------------------------
 
@@ -329,6 +337,7 @@ function telemetrySource(): () => NodeTelemetry {
       containers,
       topProcesses: top,
       ports: listening,
+      stale: staleSources(),
     };
   };
 }

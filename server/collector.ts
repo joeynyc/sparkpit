@@ -1,7 +1,8 @@
 import { isIPv4 } from "node:net";
 import { DISK_CRITICAL_PCT, DISK_WARN_PCT } from "../shared/disk";
-import { HISTORY_LIMIT } from "../shared/fleet-state";
+import { HISTORY_LIMIT, hasReading } from "../shared/fleet-state";
 import type {
+  AgentSource,
   AlertItem,
   ExecResult,
   FabricProbeResult,
@@ -29,6 +30,15 @@ const HOST_PING_INTERVAL_MS = 8000;
 const MAX_CONCURRENT_EXECS_PER_NODE = 4;
 const MAX_STREAM_STDERR_BYTES = 4096;
 const SLOW_FIELDS = ["containers", "topProcesses", "ports"] as const satisfies readonly SlowNodeField[];
+
+const SOURCE_LABELS: Record<AgentSource, string> = {
+  gpu: "GPU",
+  tLimit: "GPU thermal limit",
+  interfaces: "Network interfaces",
+  containers: "Containers",
+  ports: "Listening ports",
+  topProcesses: "Processes",
+};
 
 const GPU_HOT_C = 82;
 const MEMORY_WARN_PCT = 90;
@@ -272,6 +282,8 @@ export class FleetCollector {
   private ingest(id: NodeId, telemetry: NodeTelemetry): void {
     const node: NodeSnapshot = {
       ...telemetry,
+      // Explicit when empty: clients merge updates, so an absent key would keep the old one.
+      stale: telemetry.stale ?? {},
       ...NODES[id],
       hostRttMs: this.nodes[id].hostRttMs,
       gpu: {
@@ -298,12 +310,17 @@ export class FleetCollector {
         0
       ),
     };
+    if (telemetry.stale?.gpu === null) point.gpuMissing = true;
     this.pendingPoints[id].push(point);
     const history = this.history[id];
     history.push(point);
     if (history.length > HISTORY_LIMIT) history.splice(0, history.length - HISTORY_LIMIT);
 
-    if (this.initialProbePending && NODE_IDS.every((key) => this.nodes[key].connected)) {
+    // It runs once, so it waits for the interfaces it measures.
+    if (
+      this.initialProbePending &&
+      NODE_IDS.every((key) => this.nodes[key].connected && hasReading(this.nodes[key], "interfaces"))
+    ) {
       this.initialProbePending = false;
       this.runFabricProbe(NODE_IDS[0], NODE_IDS[1]).catch((err) => console.warn("Initial fabric probe failed:", err));
     }
@@ -358,6 +375,20 @@ export class FleetCollector {
           title: `${n.label} memory pressure`,
           detail: `${(n.memory.availableBytes / GIB).toFixed(1)} GB memory available`,
           metric: `${memPct.toFixed(0)}%`,
+        });
+      }
+      const stale = Object.entries(n.stale ?? {}) as [AgentSource, number | null][];
+      if (stale.length > 0) {
+        alerts.push({
+          id: `${id}-stale`,
+          severity: "warn",
+          kind: "stale",
+          nodeId: id,
+          title: `${n.label} readings not current`,
+          detail: stale
+            .map(([source, age]) => `${SOURCE_LABELS[source]}: ${age === null ? "no data yet" : `${age} s old`}`)
+            .join(" · "),
+          metric: "STALE",
         });
       }
     }
