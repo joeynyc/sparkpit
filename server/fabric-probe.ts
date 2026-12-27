@@ -1,6 +1,9 @@
 import { isIPv4 } from "node:net";
 import type { FabricProbeResult, NetworkInterfaceMetric, NodeId, ProbePath } from "../shared/types";
 
+/** Long enough that a healthy path answers one packet before the next leaves, as at ping's usual pace. */
+const PACKET_SPACING_SEC = 0.02;
+
 type Endpoint = Pick<NetworkInterfaceMetric, "name" | "role" | "ip" | "subnet">;
 
 interface PlannedPath extends Pick<ProbePath, "kind" | "subnet" | "sourceIface" | "targetIface"> {
@@ -65,27 +68,47 @@ export function planProbe(
   return { source, target, paths: selectProbePaths(nodes[source].interfaces, nodes[target].interfaces) };
 }
 
+/**
+ * Starts one ping per packet, on every path at once. A single-packet ping always listens for the whole `-W`;
+ * `-c 4` with a short `-i` would stop listening one interval after its last packet and report late replies as lost.
+ * Each output is captured and printed by the external `printf`, in one write, so sections cannot mix.
+ */
 export function probeCommand(paths: readonly PlannedPath[]): string {
-  return paths.map(({ kind, sourceIp, targetIp }, n) =>
-    `echo '===${n}==='; LC_ALL=C ping -n -I ${sourceIp} -c ${kind === "lan" ? 3 : 4} -i 0.2 -W 1 ${targetIp} 2>&1 || true`
-  ).join("; ");
+  if (!paths.length) return "";
+  const rounds = [1, 2, 3, 4].map((packet) =>
+    paths.map(({ kind, sourceIp, targetIp }, n) =>
+      packet <= (kind === "lan" ? 3 : 4) ? `probe ${n} ${sourceIp} ${targetIp} & ` : ""
+    ).join("")
+  ).filter(Boolean);
+  return 'probe() { r=$(LC_ALL=C ping -n -I $2 -c 1 -W 1 $3 2>&1); env printf "===%s===\\n%s\\n" $1 "$r"; }; ' +
+    `${rounds.join(`sleep ${PACKET_SPACING_SEC}; `)}wait`;
+}
+
+function mean(values: readonly number[], decimals: number): number | null {
+  if (!values.length) return null;
+  return Number((values.reduce((sum, value) => sum + value, 0) / values.length).toFixed(decimals));
 }
 
 /**
- * A path whose ping printed no summary is unmeasured (nulls) so one dead interface
- * does not hide the others; a completed ping with no replies reports 100% loss.
+ * Averages the sections of each path, one per packet. A path whose pings printed no summary is unmeasured
+ * (nulls) so one dead interface does not hide the others; completed pings with no replies report 100% loss.
  */
 export function probeResult(source: NodeId, target: NodeId, paths: readonly PlannedPath[], stdout: string): FabricProbeResult {
   let parsed = 0;
   const measured = paths.map(({ kind, subnet, sourceIface, targetIface }, n): ProbePath => {
-    const section = stdout.match(new RegExp(`===${n}===\\r?\\n([\\s\\S]*?)(?=\\n===\\d+===|$)`))?.[1] ?? "";
-    const loss = section.match(/([0-9.]+)% packet loss/);
-    const rtt = section.match(/rtt min\/avg\/max\/mdev = [0-9.]+\/([0-9.]+)\//);
-    if (loss) parsed++;
+    const losses: number[] = [];
+    const rtts: number[] = [];
+    for (const [, section] of stdout.matchAll(new RegExp(`===${n}===\\r?\\n([\\s\\S]*?)(?=\\n===\\d+===|$)`, "g"))) {
+      const loss = section.match(/([0-9.]+)% packet loss/);
+      const rtt = section.match(/rtt min\/avg\/max\/mdev = [0-9.]+\/([0-9.]+)\//);
+      if (loss) losses.push(Number(loss[1]));
+      if (loss && rtt) rtts.push(Number(rtt[1]));
+    }
+    if (losses.length) parsed++;
     return {
       kind, subnet, sourceIface, targetIface,
-      rttMs: loss && rtt ? Math.round(Number(rtt[1]) * 1000) / 1000 : null,
-      lossPct: loss ? Number(loss[1]) : null,
+      rttMs: mean(rtts, 3),
+      lossPct: mean(losses, 4),
     };
   });
   if (paths.length && !parsed) throw new ProbeError(502, `Ping failed on ${source}; no usable measurement`);
