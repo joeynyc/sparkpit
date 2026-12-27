@@ -853,7 +853,8 @@ body {
 
 /*
  * Dashes run from the first end's accent to the second's; still and dim until traffic flows.
- * One period hangs off the left edge so the lane can move by transform, which needs no repaint.
+ * The lane hangs off the left edge so that shifting it right leaves no gap. It has no animation:
+ * even a slow one would keep the browser drawing between updates.
  */
 .lane-flow {
   position: absolute;
@@ -873,12 +874,7 @@ body {
 
 .lane-flow.flowing {
   opacity: 0.95;
-  animation: flowRight 1.6s linear infinite;
-}
-
-@keyframes flowRight {
-  from { transform: translateX(0); }
-  to { transform: translateX(84px); }
+  transform: translateX(var(--lane-offset));
 }
 
 .lane-ends {
@@ -1260,5 +1256,6 @@ td.amber {
 @media (prefers-reduced-motion: reduce) {
   .pulse-dot, .spin, .lane-flow.flowing {
     animation: none;
+    transform: none;
   }
 }
