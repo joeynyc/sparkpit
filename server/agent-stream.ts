@@ -52,8 +52,9 @@ async function* inflated(stdout: ReadableStream<Uint8Array>): AsyncGenerator<Uin
 }
 
 /**
- * The complete lines an agent sends, as soon as they arrive. Login banners and shell noise can come
- * before the agent's own. Throws when the data cannot be inflated or a line does not end.
+ * The complete lines an agent sends, as soon as they arrive, and an empty list for data that completes
+ * none. Login banners and shell noise can come before the agent's own. Throws when the data cannot be
+ * inflated or a line does not end.
  */
 export async function* agentLines(stdout: ReadableStream<Uint8Array>): AsyncGenerator<string[]> {
   const decoder = new TextDecoder();
@@ -62,7 +63,7 @@ export async function* agentLines(stdout: ReadableStream<Uint8Array>): AsyncGene
     const lines = decoder.decode(chunk, { stream: true }).split("\n");
     lines[0] = unfinished + lines[0];
     unfinished = lines.pop() ?? "";
-    if (lines.length > 0) yield lines;
+    yield lines;
     if (unfinished.length > MAX_LINE_CHARS) throw new Error(`a line is longer than ${MAX_LINE_CHARS} characters`);
   }
 }

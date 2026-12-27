@@ -90,6 +90,7 @@ To add or remove a Spark later, edit the file and start SparkPit again. Your set
 - Run `ssh -o BatchMode=yes my-spark-1 hostname` yourself. SparkPit needs this to work without a password prompt or a "do you trust this host" question. Connecting once by hand answers that question for good.
 - Check the name in `sparkpit.config.json` for typos. Each Spark needs its own, different name.
 - The alert at the top of the dashboard shows the error SSH reported.
+- If it says that no readings arrive although SSH is connected, something on that Spark hangs, often a disk or a driver. The Spark comes back by itself when readings do. To try a new connection, start SparkPit again.
 
 ## Screenshots
 

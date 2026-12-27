@@ -30,12 +30,21 @@ const AGENT_COMMAND = `${PLAIN_AGENT_COMMAND} deflate`;
 const TICK_MS = 250;
 const LOCAL_HOST_SAMPLE_INTERVAL_MS = 1000;
 const RECONNECT_DELAY_MS = 2500;
+/** The delay doubles up to this while a node refuses the login: each try is logged there and can get this computer banned. */
+const REFUSED_LOGIN_DELAY_MS = 30_000;
+/** What ssh prints when a server, or a jump host, accepts none of the user's keys. */
+const REFUSED_LOGIN = /Permission denied \(|Too many authentication failures/;
 /** A stream that kept reporting this long was healthy, so it is reopened without the delay. */
 const HEALTHY_STREAM_MS = 10_000;
 /** The clock moved this far between two checks: this computer slept, and its connections are presumed dead. */
 const SLEEP_GAP_MS = 10_000;
 /** After a sleep, commands wait this long for their node to report again before they are tried anyway. */
 const COMMAND_HOLD_MS = 10_000;
+/**
+ * An open stream that sends nothing for this long is not shown as live. Longer than the agent needs
+ * when every command it runs hits its timeout (18 s), plus some seconds of stalled network.
+ */
+const SILENCE_LIMIT_MS = 30_000;
 const HOST_PING_INTERVAL_MS = 8000;
 const MAX_CONCURRENT_EXECS_PER_NODE = 4;
 const MAX_STREAM_STDERR_BYTES = 4096;
@@ -165,6 +174,11 @@ export class FleetCollector {
   // during sleep, which only makes a stream look shorter than it was.
   private streamStartedAt = perNode(() => 0);
   private lastSampleAt = perNode(() => 0);
+  /**
+   * Ticks since each open stream last sent anything. Ticks and not time, because they stop while
+   * this computer sleeps or the server is blocked, when the node is not the silent one.
+   */
+  private silentTicks = new Map<NodeId, number>();
   /** Commands wait on these after a sleep; see COMMAND_HOLD_MS. */
   private holds = new Map<NodeId, { promise: Promise<void>; resolve: () => void }>();
   private lastCheckAt = Date.now();
@@ -188,7 +202,10 @@ export class FleetCollector {
     );
     for (const id of NODE_IDS) void collector.streamNode(id);
     collector.timers.push(
-      setInterval(() => collector.flush(), TICK_MS),
+      setInterval(() => {
+        collector.checkForSilence();
+        collector.flush();
+      }, TICK_MS),
       setInterval(async () => {
         const localHost = await sampleLocalHost();
         if (sameLocalHost(localHost, collector.localHost)) return;
@@ -265,8 +282,28 @@ export class FleetCollector {
     if (slept) for (const id of NODE_IDS) void this.replaceStream(id);
   }
 
+  /**
+   * Shows nodes as offline whose agent hangs while ssh stays connected. The stream is left open: the
+   * next reading brings the node back, and a restart would add one more stuck agent each time.
+   */
+  private checkForSilence(): void {
+    for (const [id, before] of this.silentTicks) {
+      const ticks = before + 1;
+      this.silentTicks.set(id, ticks);
+      if (ticks * TICK_MS !== SILENCE_LIMIT_MS) continue;
+      const seconds = SILENCE_LIMIT_MS / 1000;
+      this.markOffline(
+        id,
+        this.lastSampleAt[id] >= this.streamStartedAt[id]
+          ? `No readings for over ${seconds} s, but SSH is still connected. Something on this Spark may be stuck. Waiting for it...`
+          : `No reading yet, over ${seconds} s after starting SSH. This Spark may be busy or stuck. Still waiting...`
+      );
+    }
+  }
+
   private async replaceStream(id: NodeId): Promise<void> {
     this.streamRuns[id]++;
+    this.silentTicks.delete(id);
     this.markOffline(id, "Connection reset after a pause or clock change. Reconnecting...");
     // SIGKILL, as in runSsh.
     this.streams.get(id)?.kill("SIGKILL");
@@ -307,6 +344,7 @@ export class FleetCollector {
   private async streamNode(id: NodeId): Promise<void> {
     const run = this.streamRuns[id];
     let agentCommand = AGENT_COMMAND;
+    let retryDelay = RECONNECT_DELAY_MS;
     while (!this.stopped && run === this.streamRuns[id]) {
       this.streamStartedAt[id] = performance.now();
       // The script arrives on stdin, so it never appears in the node's process list.
@@ -316,6 +354,7 @@ export class FleetCollector {
         stderr: "pipe",
       });
       this.streams.set(id, proc);
+      this.silentTicks.set(id, 0);
 
       const [unreadable, stderr, exitCode] = await Promise.all([
         this.consumeTelemetry(id, proc.stdout).catch((err: Error) => {
@@ -327,15 +366,20 @@ export class FleetCollector {
         proc.exited,
       ]);
       if (this.stopped || run !== this.streamRuns[id]) return;
+      this.silentTicks.delete(id);
 
       // Something else on the node may be writing to the same stdout. That breaks a compressed
       // stream but not plain lines, so the next connection uses those.
       agentCommand = unreadable ? PLAIN_AGENT_COMMAND : AGENT_COMMAND;
 
       const reason = unreadable || stderr.text.trim().split("\n").pop() || `exit code ${exitCode}`;
-      this.markOffline(id, `SSH stream ended (${reason}). Reconnecting...`);
       const reportedFor = this.lastSampleAt[id] - this.streamStartedAt[id]; // negative without a sample
-      if (reportedFor < HEALTHY_STREAM_MS) await Bun.sleep(RECONNECT_DELAY_MS);
+      const refused = exitCode === 255 && reportedFor < 0 && REFUSED_LOGIN.test(stderr.text);
+      if (!refused) retryDelay = RECONNECT_DELAY_MS;
+      const next = refused ? `Trying again in ${retryDelay / 1000} s...` : "Reconnecting...";
+      this.markOffline(id, `SSH stream ended (${reason}). ${next}`);
+      if (reportedFor < HEALTHY_STREAM_MS) await Bun.sleep(retryDelay);
+      if (refused) retryDelay = Math.min(retryDelay * 2, REFUSED_LOGIN_DELAY_MS);
     }
   }
 
@@ -346,6 +390,8 @@ export class FleetCollector {
     for await (const lines of agentLines(stdout)) {
       this.checkForSleep();
       if (run !== this.streamRuns[id]) return; // read before the sleep, so no longer true
+      // Any data counts, not only a whole sample: a large one can take long on a slow link.
+      this.silentTicks.set(id, 0);
       for (const line of lines) {
         if (line === MARKER_LINE) {
           compressed = true;
@@ -449,7 +495,7 @@ export class FleetCollector {
           severity: "critical",
           kind: "offline",
           nodeId: id,
-          title: `${n.label} SSH stream offline`,
+          title: `${n.label} telemetry offline`,
           detail: n.error ?? "Unable to reach node",
           metric: "OFFLINE",
         });

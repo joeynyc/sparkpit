@@ -1,5 +1,5 @@
 /**
- * Sleep, clock steps and retry spacing. Bun.spawn, the clock and the timers are stand-ins, so no
+ * Sleep, clock steps, silent streams and retry spacing. Bun.spawn, the clock and the timers are stand-ins, so no
  * ssh, ping or other process is ever started and nothing here depends on real time.
  */
 import { afterAll, beforeEach, expect, spyOn, test } from "bun:test";
@@ -10,6 +10,7 @@ import type { ExecResult, FleetTick } from "../shared/types";
 
 const TICK_MS = 250;
 const RETRY_MS = 2500;
+const SILENCE_MS = 30_000;
 const HOUR_MS = 3_600_000;
 
 interface FakeProcess {
@@ -18,8 +19,8 @@ interface FakeProcess {
   at: number;
   signals: unknown[];
   write(text: string): void;
-  /** Ends the process and closes its output. */
-  exit(code: number): void;
+  /** Ends the process and closes its output, after a last message on stderr. */
+  exit(code: number, message?: string): void;
 }
 
 const spawned: FakeProcess[] = [];
@@ -32,6 +33,12 @@ const spawn = spyOn(Bun, "spawn").mockImplementation(((cmd: string[]) => {
       out = controller;
     },
   });
+  let err!: ReadableStreamDefaultController<Uint8Array>;
+  const stderr = new ReadableStream<Uint8Array>({
+    start(controller) {
+      err = controller;
+    },
+  });
   const { promise: exited, resolve } = Promise.withResolvers<number>();
   let closed = false;
   const proc: FakeProcess = {
@@ -39,10 +46,12 @@ const spawn = spyOn(Bun, "spawn").mockImplementation(((cmd: string[]) => {
     at: mono,
     signals: [],
     write: (text) => out.enqueue(new TextEncoder().encode(text)),
-    exit: (code) => {
+    exit: (code, message = "") => {
       if (closed) return;
       closed = true;
       out.close();
+      err.enqueue(new TextEncoder().encode(message));
+      err.close();
       resolve(code);
     },
   };
@@ -52,7 +61,7 @@ const spawn = spyOn(Bun, "spawn").mockImplementation(((cmd: string[]) => {
   onSpawn?.(proc);
   return {
     stdout,
-    stderr: new Blob([]).stream(),
+    stderr,
     exited,
     // The shared connection also holds the client's output, so killing the client need not close it.
     kill(signal: unknown) {
@@ -351,6 +360,145 @@ test("stopping while a connection is being retired opens no new stream", async (
   stops()[0].exit(0);
   await settle();
   expect(streams()).toHaveLength(1);
+});
+
+test("a node that stops reporting while ssh stays connected is shown offline, and is back with its next reading", async () => {
+  const { collector, node, readings } = await start();
+  streams()[0].write(sample(1));
+  await settle();
+  await pass(SILENCE_MS - TICK_MS);
+  expect(node().connected).toBe(true);
+  await pass(TICK_MS);
+  expect(node()).toMatchObject({ connected: false, error: expect.stringContaining("SSH is still connected") });
+
+  // It is only shown: a restart would leave one more stuck agent on the node each time.
+  await pass(HOUR_MS / 6);
+  expect(streams()).toHaveLength(1);
+  expect(streams()[0].signals).toEqual([]);
+  expect(stops()).toHaveLength(0);
+
+  streams()[0].write(sample(2));
+  await settle();
+  expect(node()).toMatchObject({ connected: true, error: null });
+  expect(readings()).toEqual([1, 2]);
+
+  // And it is noticed again.
+  await pass(SILENCE_MS);
+  expect(node().connected).toBe(false);
+  collector.stop();
+});
+
+test("a node that never reports does not stay on 'Connecting'", async () => {
+  const { collector, node } = await start();
+  streams()[0].write("a login banner\n");
+  await settle();
+  await pass(SILENCE_MS - TICK_MS);
+  expect(node().error).toContain("Connecting");
+  await pass(TICK_MS);
+  expect(node()).toMatchObject({ connected: false, error: expect.stringContaining("No reading yet") });
+  streams()[0].write(sample(1));
+  await settle();
+  expect(node()).toMatchObject({ connected: true, error: null });
+  collector.stop();
+});
+
+test("a large sample that arrives slowly is not silence", async () => {
+  const { collector, node } = await start();
+  await report(streams()[0], 1);
+  for (const part of sample(2).match(/.{1,80}\n?/g) ?? []) {
+    streams()[0].write(part);
+    await pass(SILENCE_MS - TICK_MS);
+    expect(node().connected).toBe(true);
+  }
+  collector.stop();
+});
+
+test("time in which the server itself did not run is not silence", async () => {
+  const { collector, node } = await start();
+  await report(streams()[0], 1);
+  for (let pause = 0; pause < 20; pause++) {
+    mono += 9_000;
+    await tick();
+  }
+  expect(node().connected).toBe(true);
+  expect(stops()).toHaveLength(0);
+  collector.stop();
+});
+
+test("silence is counted for the new stream after a reconnect, not for the one before", async () => {
+  const { collector, node } = await start();
+  await report(streams()[0], 1);
+  await pass(SILENCE_MS - 2000);
+  streams()[0].exit(255);
+  await settle();
+  await pass(RETRY_MS);
+  expect(streams()).toHaveLength(2);
+  await pass(SILENCE_MS - TICK_MS);
+  expect(node().error).toContain("SSH stream ended");
+  await pass(TICK_MS);
+  expect(node().error).toContain("No reading yet");
+  collector.stop();
+});
+
+const REFUSED = "user@demo-spark-1: Permission denied (publickey,password).\r\n";
+
+test("a node that refuses the login is tried less and less often, and is back within 30 s of the fix", async () => {
+  onSpawn = (proc) => proc.cmd[0] === "ssh" && proc.exit(255, REFUSED);
+  const { collector, node } = await start();
+  await settle();
+  await pass(HOUR_MS);
+  const starts = streams().map(({ at }) => at);
+  const gaps = starts.slice(1).map((at, i) => at - starts[i]);
+  expect(gaps.slice(0, 5)).toEqual([2_500, 5_000, 10_000, 20_000, 30_000]);
+  expect(new Set(gaps.slice(5))).toEqual(new Set([30_000]));
+  expect(node().error).toBe(
+    "SSH stream ended (user@demo-spark-1: Permission denied (publickey,password).). Trying again in 30 s..."
+  );
+
+  onSpawn = (proc) => proc.cmd[0] === "ssh" && proc.write(sample(1));
+  await pass(30_000);
+  expect(node().connected).toBe(true);
+  collector.stop();
+});
+
+test("the longer delay is only for refused logins", async () => {
+  const { collector } = await start();
+  /** Ends the newest stream and returns how long the next one takes to start. */
+  const retry = async (code: number, message?: string) => {
+    const ended = streams().length;
+    const from = mono;
+    streams().at(-1)?.exit(code, message);
+    await settle();
+    while (streams().length === ended) await pass(TICK_MS);
+    return mono - from;
+  };
+  expect(await retry(255, REFUSED)).toBe(2_500);
+  expect(await retry(255, REFUSED)).toBe(5_000);
+  expect(await retry(255, "ssh: connect to host demo-spark-1 port 22: Connection refused\n")).toBe(2_500);
+  // Another failure in between starts it again from the short delay.
+  expect(await retry(255, REFUSED)).toBe(2_500);
+  expect(await retry(126, "bash: python3: Permission denied (oops)\n")).toBe(2_500);
+  expect(await retry(255, "Received disconnect: Too many authentication failures\nDisconnected\n")).toBe(2_500);
+  expect(await retry(255, REFUSED)).toBe(5_000);
+  // A login that worked cannot have been refused, whatever a later message says.
+  streams().at(-1)?.write(sample(1));
+  await settle();
+  expect(await retry(255, REFUSED)).toBe(2_500);
+  collector.stop();
+});
+
+test("waking the computer cuts the wait after a refused login short", async () => {
+  onSpawn = (proc) => proc.cmd[0] === "ssh" && proc.exit(255, REFUSED);
+  const { collector } = await start();
+  await settle();
+  await pass(HOUR_MS / 60);
+  const before = streams().length;
+  await jump(HOUR_MS);
+  expect(streams().length).toBe(before + 1);
+  // The old wait ends in these 15 s, without a stream of its own: these are the retries after 2.5 and 5 s.
+  await pass(15_000);
+  expect(streams().length).toBe(before + 3);
+  collector.stop();
 });
 
 /** How a stream behaves: how long it reports before it ends, or null if it never does. */
