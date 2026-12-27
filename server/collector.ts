@@ -134,6 +134,8 @@ export class FleetCollector {
   private slowJson = perNode<Partial<Record<SlowNodeField, string>>>(() => ({}));
   private sentSlowJson = perNode<Partial<Record<SlowNodeField, string>>>(() => ({}));
   private activeExecs = perNode(() => 0);
+  /** Pings started per node; only the newest one's result counts. */
+  private pingRuns = perNode(() => 0);
   private streams = new Map<NodeId, Bun.Subprocess>();
   private timers: Timer[] = [];
   private probes: FabricProbeResult[] = [];
@@ -162,7 +164,9 @@ export class FleetCollector {
         collector.localHost = localHost;
         collector.localHostChanged = true;
       }, LOCAL_HOST_SAMPLE_INTERVAL_MS),
-      setInterval(() => void collector.pingNodes(), HOST_PING_INTERVAL_MS)
+      setInterval(() => {
+        for (const id of NODE_IDS) void collector.pingNode(id);
+      }, HOST_PING_INTERVAL_MS)
     );
     return collector;
   }
@@ -249,6 +253,7 @@ export class FleetCollector {
   private async consumeTelemetry(id: NodeId, stdout: ReadableStream<Uint8Array>): Promise<void> {
     const decoder = new TextDecoder();
     let buffer = "";
+    let pinged = false;
     for await (const chunk of stdout) {
       buffer += decoder.decode(chunk, { stream: true });
       let newline = buffer.indexOf("\n");
@@ -265,6 +270,11 @@ export class FleetCollector {
           continue; // a line cut short by a dropped connection
         }
         this.ingest(id, telemetry);
+        // Once per connection, as soon as there is an address, instead of waiting for the timer.
+        if (!pinged && this.lanIp(id)) {
+          pinged = true;
+          void this.pingNode(id);
+        }
       }
     }
   }
@@ -380,17 +390,20 @@ export class FleetCollector {
     }
   }
 
-  private async pingNodes(): Promise<void> {
-    await Promise.all(
-      NODE_IDS.map(async (id) => {
-        const ip = this.nodes[id].interfaces.find((iface) => iface.role === "lan")?.ip;
-        const rtt = ip && isIPv4(ip) ? await pingOnce(ip) : null;
-        if (this.nodes[id].hostRttMs !== rtt) {
-          this.nodes[id].hostRttMs = rtt;
-          this.dirtyNodes.add(id);
-        }
-      })
-    );
+  private lanIp(id: NodeId): string | null {
+    const ip = this.nodes[id].interfaces.find((iface) => iface.role === "lan")?.ip;
+    return ip && isIPv4(ip) ? ip : null;
+  }
+
+  private async pingNode(id: NodeId): Promise<void> {
+    const run = ++this.pingRuns[id];
+    const ip = this.lanIp(id);
+    const rtt = ip ? await pingOnce(ip) : null;
+    if (run !== this.pingRuns[id]) return; // a newer ping has started
+    if (this.nodes[id].hostRttMs !== rtt) {
+      this.nodes[id].hostRttMs = rtt;
+      this.dirtyNodes.add(id);
+    }
   }
 
   async runFabricProbe(sourceId: unknown, targetId: unknown): Promise<FabricProbeResult> {
