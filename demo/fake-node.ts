@@ -11,8 +11,10 @@
  *                     and every one-shot command is recorded in `commands.log`
  *                     Also: `noise-<host>` makes something else print between its samples,
  *                     `damage-<host>` sends an unfinished line before each sample,
+ *                     `flood-<host>` repeats a compressed sample as fast as the server reads it,
  *                     and `nopython-<host>` leaves it without python3
  */
+import { once } from "node:events";
 import { appendFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { constants, deflateRawSync } from "node:zlib";
@@ -351,18 +353,26 @@ async function streamTelemetry(): Promise<void> {
   const sample = telemetrySource();
   const deflate = command.endsWith(" deflate");
   if (deflate) process.stdout.write("\n\0deflate\n");
-  const send = (line: string) => {
-    if (!deflate) return void process.stdout.write(line);
-    // Framed as in server/agent.py. Unlike there, no line refers to earlier ones.
-    const frame = deflateRawSync(line, { finishFlush: constants.Z_SYNC_FLUSH });
+  /** As server/agent.py sends a line. Refers to `previous`, if given, and to nothing else. */
+  const frameOf = (line: string, previous?: string) => {
+    const dictionary = previous === undefined ? undefined : Buffer.from(previous);
+    const frame = deflateRawSync(line, { finishFlush: constants.Z_SYNC_FLUSH, dictionary });
     const length = Buffer.alloc(4);
     length.writeUInt32BE(frame.length);
-    process.stdout.write(Buffer.concat([length, frame]));
+    return Buffer.concat([length, frame]);
   };
+  const send = (line: string) => process.stdout.write(deflate ? frameOf(line) : line);
   while (!offline()) {
     if (flagged("noise")) process.stdout.write("noise\n");
     if (flagged("damage")) send('{"hostname":\n');
-    send(`${JSON.stringify(sample())}\n`);
+    const line = `${JSON.stringify(sample())}\n`;
+    send(line);
+    if (deflate && flagged("flood")) {
+      // Each frame says only "the same again", so there are very many of them.
+      const again = frameOf(line, line);
+      const batch = Buffer.concat(Array(1000).fill(again));
+      while (true) if (!process.stdout.write(batch)) await once(process.stdout, "drain");
+    }
     await Bun.sleep(intervalMs);
   }
   console.error(`Connection to ${host} closed by remote host.`);

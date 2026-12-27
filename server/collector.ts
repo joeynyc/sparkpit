@@ -29,6 +29,8 @@ const TICK_MS = 250;
 const LOCAL_HOST_SAMPLE_INTERVAL_MS = 1000;
 const RECONNECT_DELAY_MS = 2500;
 const HOST_PING_INTERVAL_MS = 8000;
+/** How long one node's data may keep the server from the other nodes and the browsers. */
+const MAX_TURN_MS = 10;
 const MAX_CONCURRENT_EXECS_PER_NODE = 4;
 const MAX_STREAM_STDERR_BYTES = 4096;
 const SLOW_FIELDS = ["containers", "topProcesses", "ports"] as const satisfies readonly SlowNodeField[];
@@ -261,8 +263,18 @@ export class FleetCollector {
   private async consumeTelemetry(id: NodeId, stdout: ReadableStream<Uint8Array>): Promise<void> {
     let compressed = false;
     const input = new AgentLines();
+    let turnStart = 0;
+    let turnEnd = 0;
     for await (const chunk of stdout) {
-      for (const line of input.push(chunk)) {
+      // Data that was already waiting arrives without a pause, so it belongs to the same turn.
+      if (performance.now() - turnEnd > 1) turnStart = performance.now();
+      input.add(chunk);
+      for (let line = input.next(); line !== null; line = input.next()) {
+        if (performance.now() - turnStart > MAX_TURN_MS) {
+          await Bun.sleep(0);
+          if (this.stopped) return;
+          turnStart = performance.now();
+        }
         if (line === MARKER_LINE) {
           compressed = true;
           continue;
@@ -279,6 +291,7 @@ export class FleetCollector {
         }
         this.ingest(id, telemetry);
       }
+      turnEnd = performance.now();
     }
   }
 
