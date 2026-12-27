@@ -10,6 +10,7 @@
  *   FAKE_STATE_DIR    optional; a file `drop-<host>` there takes that node offline,
  *                     `stale-<host>` holds the `stale` JSON its samples carry,
  *                     `lines-<host>` holds lines it sends instead of samples,
+ *                     `hold-<host>` delays its one-shot answers until the file is gone,
  *                     and every one-shot command is recorded in `commands.log`
  *                     Also: `noise-<host>` makes something else print between its samples,
  *                     `damage-<host>` sends an unfinished line before each sample,
@@ -566,13 +567,14 @@ if (!TOPOLOGIES.includes(topology)) {
   process.exitCode = 0; // a request to the shared connection, and the demo has none
 } else if (offline()) {
   console.error(`ssh: connect to host ${host} port 22: Connection timed out`);
-  process.exitCode = 1;
+  process.exitCode = 255;
 } else if (command === "python3 -u -" || command === "python3 -u - deflate") {
   await streamTelemetry();
 } else if (!command) {
   await shell();
 } else {
   if (stateDir) appendFileSync(join(stateDir, "commands.log"), `${JSON.stringify({ host, command })}\n`);
+  while (stateDir && existsSync(join(stateDir, `hold-${host}`))) await Bun.sleep(20);
   const cmd = unwrap(command);
   const { text, exitCode } = answer(cmd);
   // A failing command writes to stderr; the caller's `2>&1` decides where that lands.

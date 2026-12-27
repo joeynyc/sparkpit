@@ -2,7 +2,7 @@
  * Runs the real server against the fake nodes in demo/ (no hardware, no network)
  * and checks it through its public HTTP and WebSocket API at several fleet sizes.
  */
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { once } from "node:events";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
@@ -10,7 +10,16 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { gunzipSync, inflateRawSync, constants as zlib } from "node:zlib";
 import { applyTick } from "../shared/fleet-state";
-import type { ExecResult, FabricProbeResult, FleetStatePayload, NodeId, NodeTelemetry, ServerMessage } from "../shared/types";
+import {
+  EXEC_STREAM_TYPE,
+  type ExecResult,
+  type FabricProbeResult,
+  type FleetStatePayload,
+  type NodeId,
+  type NodeTelemetry,
+  type ServerMessage,
+} from "../shared/types";
+import { execOnNodes, RefusedError } from "../src/api";
 
 const REPO = path.resolve(import.meta.dir, "..");
 const TOKEN = "fleet-integration-test-token-0123456789";
@@ -29,7 +38,13 @@ interface Fleet {
   hosts: string[];
   /** FAKE_STATE_DIR of the fake nodes. */
   stateDir: string;
-  api(route: string, body?: unknown): Promise<Response>;
+  url(route: string): string;
+  headers: Record<string, string>;
+  api(route: string, body?: unknown, init?: RequestInit): Promise<Response>;
+  /** Ends the server process, whose signal handler exits at once on SIGTERM. */
+  stop(signal: "SIGTERM" | "SIGKILL"): void;
+  /** Makes a node accept one-shot commands but not answer them until the returned function is called. */
+  hold(index: number): () => void;
   state(): Promise<FleetStatePayload>;
   telemetry(sparse?: boolean): WebSocket;
   /** Hosts that were handed a one-shot command containing `marker`. */
@@ -131,11 +146,20 @@ async function startFleet(
     ids,
     hosts,
     stateDir,
-    api: (route, body) =>
-      fetch(`http://127.0.0.1:${port}${route}`, {
-        headers,
+    url: (route) => `http://127.0.0.1:${port}${route}`,
+    headers,
+    api: (route, body, init) =>
+      fetch(fleet.url(route), {
+        ...init,
+        headers: { ...headers, ...init?.headers },
         ...(body === undefined ? {} : { method: "POST", body: JSON.stringify(body) }),
       }),
+    stop: (signal) => server.kill(signal),
+    hold(index) {
+      const file = path.join(stateDir, `hold-${hosts[index]}`);
+      writeFileSync(file, "");
+      return () => rmSync(file, { force: true });
+    },
     state: async () => (await (await fleet.api("/api/state")).json()) as FleetStatePayload,
     telemetry: (sparse = false) =>
       new HeaderWebSocket(`ws://127.0.0.1:${port}/ws/telemetry${sparse ? "?sparse=1" : ""}`, { headers }),
@@ -279,6 +303,194 @@ async function expectProbePaths(fleet: Fleet, state: FleetStatePayload): Promise
     expect(probed.rttMs).toBeGreaterThan(0);
     expect(probed.rttMs).toBeLessThan(1);
   }
+}
+
+/** Asks for the streamed form of a command and returns a function that resolves to the next result, or null at the end. */
+async function streamExec(fleet: Fleet, command: string, signal?: AbortSignal): Promise<() => Promise<ExecResult | null>> {
+  const res = await fleet.api("/api/exec", { command }, { headers: { Accept: EXEC_STREAM_TYPE }, signal });
+  expect(res.status).toBe(200);
+  expect(res.headers.get("content-type")).toBe(EXEC_STREAM_TYPE);
+  if (!res.body) throw new Error("Streamed exec has no body");
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  return async () => {
+    while (!buffer.includes("\n")) {
+      const { value, done } = await reader.read();
+      if (done) return null;
+      buffer += decoder.decode(value, { stream: true });
+    }
+    const end = buffer.indexOf("\n");
+    const result: ExecResult = JSON.parse(buffer.slice(0, end));
+    buffer = buffer.slice(end + 1);
+    return result;
+  };
+}
+
+/** Starts commands on a held node until it is at its limit. They stay there until the hold is released. */
+async function fillNode(fleet: Fleet, index: number): Promise<Promise<Response>[]> {
+  const fillers = Array.from({ length: 4 }, () =>
+    fleet.api("/api/exec", { command: "hostname # filler", nodes: [fleet.ids[index]] })
+  );
+  await until("the node to hold four commands", async () => fleet.received("filler").length === 4);
+  return fillers;
+}
+
+test(
+  "streamed exec: a slow node does not delay the others, and an unreachable one is its own result",
+  async () => {
+    const fleet = await startFleet(4, "ring");
+    const release = fleet.hold(1);
+    writeFileSync(path.join(fleet.stateDir, `drop-${fleet.hosts[2]}`), "");
+
+    const next = await streamExec(fleet, "hostname # stream");
+    // These arrive while node 1 is still running its command.
+    const early = [await next(), await next(), await next()];
+    expect(early.map((result) => result?.nodeId).sort()).toEqual([fleet.ids[0], fleet.ids[2], fleet.ids[3]]);
+    const refused = early.find((result) => result?.nodeId === fleet.ids[2]);
+    expect(refused?.outcome).toBe("unknown");
+    expect(refused?.stderr).toContain("Connection timed out");
+
+    release();
+    expect(await next()).toMatchObject({ nodeId: fleet.ids[1], exitCode: 0, stdout: "spark-02\n" });
+    expect(await next()).toBeNull();
+  },
+  TEST_TIMEOUT_MS
+);
+
+test(
+  "a node at its command limit is reported as not run without losing the other results",
+  async () => {
+    const fleet = await startFleet(3, "ring");
+    const release = fleet.hold(1);
+    const fillers = await fillNode(fleet, 1);
+    const [first, busy, last] = fleet.ids;
+    const notRun = { nodeId: busy, exitCode: -1, outcome: "not-run", stderr: expect.stringContaining("already has 4 commands") };
+
+    const next = await streamExec(fleet, "hostname # to-stream");
+    const streamed = [await next(), await next(), await next()];
+    expect(await next()).toBeNull();
+    expect(streamed.find((result) => result?.nodeId === busy)).toMatchObject(notRun);
+    expect(streamed.filter((result) => result?.exitCode === 0).map((result) => result?.nodeId).sort()).toEqual([first, last]);
+
+    // The plain JSON form keeps request order.
+    const plain = await fleet.api("/api/exec", { command: "hostname # to-plain" });
+    expect(plain.status).toBe(200);
+    expect(await plain.json()).toMatchObject({
+      command: "hostname # to-plain",
+      results: [{ nodeId: first, exitCode: 0 }, notRun, { nodeId: last, exitCode: 0 }],
+    });
+
+    // It is an error only when the command started nowhere.
+    const nowhere = await fleet.api("/api/exec", { command: "hostname # to-busy", nodes: [busy] });
+    expect(nowhere.status).toBe(429);
+    expect(await nowhere.json()).toEqual({ error: expect.stringContaining("already has 4 commands") });
+    expect(fleet.received("to-").sort()).toEqual([fleet.hosts[0], fleet.hosts[0], fleet.hosts[2], fleet.hosts[2]]);
+
+    release();
+    for (const filler of await Promise.all(fillers)) expect(filler.status).toBe(200);
+  },
+  TEST_TIMEOUT_MS
+);
+
+test(
+  "a client that leaves mid-stream does not stop its commands",
+  async () => {
+    const fleet = await startFleet(2, "ring");
+    const release = fleet.hold(1);
+    const nodes = [fleet.ids[1]];
+    for (let i = 1; i <= 4; i++) {
+      const client = new AbortController();
+      const next = await streamExec(fleet, "hostname # abandoned", client.signal);
+      expect(await next()).toMatchObject({ nodeId: fleet.ids[0], exitCode: 0 });
+      client.abort();
+    }
+    // Given time to notice the disconnects, the server still counts all four as running.
+    await Bun.sleep(500);
+    expect((await fleet.api("/api/exec", { command: "hostname", nodes })).status).toBe(429);
+
+    release();
+    await until("the abandoned commands to finish", async () =>
+      (await fleet.api("/api/exec", { command: "hostname", nodes })).status === 200
+    );
+  },
+  TEST_TIMEOUT_MS
+);
+
+test(
+  "a response that is quiet for longer than Bun's idle timeout is not cut",
+  async () => {
+    const fleet = await startFleet(2, "ring");
+    const release = fleet.hold(1);
+    const next = await streamExec(fleet, "hostname");
+    expect(await next()).toMatchObject({ nodeId: fleet.ids[0] });
+    const last = next();
+    const logs = fleet.api(`/api/containers/logs?node=${fleet.ids[1]}&name=web`);
+    const scan = fleet.api(`/api/storage/analyze?node=${fleet.ids[1]}`);
+    const cut = Promise.race([last, logs, scan]).then(() => "answered", () => "cut");
+
+    // A real delay: the 10 s timer is Bun's own, in the server process, and is checked every few seconds.
+    expect(await Promise.race([cut, Bun.sleep(14_000)])).toBeUndefined();
+    release();
+    expect(await last).toMatchObject({ nodeId: fleet.ids[1], exitCode: 0 });
+    expect((await logs).status).toBe(200);
+    expect(await (await scan).json()).toMatchObject({ timedOut: false, output: expect.stringContaining("DOCKER DISK") });
+  },
+  TEST_TIMEOUT_MS
+);
+
+test(
+  "logs, scans and container actions say when ssh failed",
+  async () => {
+    const fleet = await startFleet(1, "ring");
+    writeFileSync(path.join(fleet.stateDir, `drop-${fleet.hosts[0]}`), "");
+    const node = fleet.ids[0];
+    const failed = { exitCode: 255, outcome: "unknown", timedOut: false, truncated: false };
+    const reason = expect.stringContaining("Connection timed out");
+
+    const logs = await fleet.api(`/api/containers/logs?node=${node}&name=web`);
+    expect(await logs.json()).toMatchObject({ ...failed, logs: reason });
+    const scan = await fleet.api(`/api/storage/analyze?node=${node}`);
+    expect(await scan.json()).toMatchObject({ ...failed, output: reason });
+    const action = await fleet.api("/api/containers/action", { nodeId: node, name: "web", action: "restart" });
+    expect(await action.json()).toMatchObject({ ...failed, stderr: reason });
+  },
+  TEST_TIMEOUT_MS
+);
+
+for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+  test(
+    `the page's client keeps what arrived when the server gets ${signal} mid-run`,
+    async () => {
+      const fleet = await startFleet(3, "ring");
+      const release = fleet.hold(1);
+      // The page asks for a relative URL; everything else is its own code.
+      const realFetch = globalThis.fetch;
+      const spy = spyOn(globalThis, "fetch").mockImplementation(((url: string, init?: RequestInit) =>
+        realFetch(fleet.url(url), { ...init, headers: { ...init?.headers, ...fleet.headers } })) as typeof fetch);
+      const arrived: ExecResult[] = [];
+      let error: unknown;
+      try {
+        for await (const batch of execOnNodes(fleet.ids, "hostname # cut")) {
+          arrived.push(...batch);
+          if (arrived.length < 2) continue;
+          // The held node may be slower to start than the others are to finish.
+          await until("every node to have the command", async () => fleet.received("cut").length === fleet.ids.length);
+          fleet.stop(signal);
+        }
+      } catch (err) {
+        error = err;
+      } finally {
+        spy.mockRestore();
+        release();
+      }
+      // The held node did start the command, so its missing result must not pass for a refusal.
+      expect(fleet.received("cut").sort()).toEqual(fleet.hosts);
+      expect(arrived.map((result) => result.nodeId).sort()).toEqual([fleet.ids[0], fleet.ids[2]]);
+      expect(error).not.toBeInstanceOf(RefusedError);
+    },
+    TEST_TIMEOUT_MS
+  );
 }
 
 test(

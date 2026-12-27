@@ -4,7 +4,8 @@ import "@xterm/xterm/css/xterm.css";
 import { Play, Radio, RotateCw, Terminal as TermIcon, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ExecResult, NodeId, NodeSnapshot } from "../../shared/types";
-import { errorMessage, postJson } from "../api";
+import { errorMessage, execOnNodes, RefusedError } from "../api";
+import { ExecResultGrid } from "./ExecResultGrid";
 
 type TerminalFrame = { type: "output"; data: string } | { type: "exit"; code: number };
 
@@ -147,6 +148,8 @@ export default function OpsTerminalView({ nodes, initialNodeId }: OpsTerminalVie
     initialNodeId !== undefined ? nodeIds.filter((id) => id === initialNodeId) : nodeIds
   );
   const [running, setRunning] = useState(false);
+  // The nodes the latest command was sent to, in fleet order, and the results that have arrived so far.
+  const [sentTo, setSentTo] = useState<NodeId[]>([]);
   const [results, setResults] = useState<ExecResult[]>([]);
   const [execError, setExecError] = useState<string | null>(null);
   const [syncInput, setSyncInput] = useState("");
@@ -168,18 +171,23 @@ export default function OpsTerminalView({ nodes, initialNodeId }: OpsTerminalVie
 
   const execute = async (cmd: string) => {
     if (running || targets.length === 0 || !cmd.trim()) return;
+    const sendTo = nodeIds.filter((id) => targets.includes(id));
     setCommand(cmd);
     setRunning(true);
+    setSentTo(sendTo);
     setResults([]);
     setExecError(null);
     try {
-      const res = await postJson<{ results: ExecResult[] }>("/api/exec", {
-        nodes: nodeIds.filter((id) => targets.includes(id)),
-        command: cmd,
-      });
-      setResults(res.results);
+      for await (const arrived of execOnNodes(sendTo, cmd)) {
+        setResults((prev) => [...prev, ...arrived]);
+      }
     } catch (err) {
-      setExecError(errorMessage(err));
+      if (err instanceof RefusedError) {
+        setSentTo([]);
+        setExecError(`Command was not run: ${err.message}`);
+      } else {
+        setExecError(`Results are incomplete: ${errorMessage(err)}`);
+      }
     } finally {
       setRunning(false);
     }
@@ -268,35 +276,11 @@ export default function OpsTerminalView({ nodes, initialNodeId }: OpsTerminalVie
 
           {execError && (
             <div className="notice-error" role="alert">
-              Command was not run: {execError}
+              {execError}
             </div>
           )}
 
-          {results.length > 0 && (
-            <div className="fleet-grid">
-              {results.map((r) => {
-                const flags = [r.timedOut && "TIMED OUT", r.truncated && "OUTPUT TRUNCATED"].filter(Boolean);
-                const ok = r.exitCode === 0 && flags.length === 0;
-                return (
-                  <div key={r.nodeId} className="telemetry-box">
-                    <div className="telemetry-box-head">
-                      <span className="telemetry-box-label" style={{ color: nodes[r.nodeId].accent }}>
-                        {nodes[r.nodeId].label} ({r.sshHost})
-                      </span>
-                      <span className="mono text-sm" style={{ color: ok ? "var(--spark0)" : "var(--crimson)" }}>
-                        {[`EXIT ${r.exitCode}`, `${r.durationMs}ms`, ...flags].join(" · ")}
-                      </span>
-                    </div>
-                    <pre className="log-pre" style={{ maxHeight: 220 }}>
-                      {r.stdout || (!r.stderr && "(no output)")}
-                      {r.stdout && r.stderr ? "\n" : ""}
-                      {r.stderr}
-                    </pre>
-                  </div>
-                );
-              })}
-            </div>
-          )}
+          <ExecResultGrid nodes={nodes} sentTo={sentTo} results={results} running={running} />
         </div>
       </div>
 

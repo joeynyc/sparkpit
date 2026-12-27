@@ -224,4 +224,12 @@ export interface ExecResult {
   /** Output exceeded the server's cap and the command was stopped. */
   truncated: boolean;
   timedOut: boolean;
+  /**
+   * Set when `exitCode` is not the command's own. "not-run": it was never started there. "unknown": ssh failed
+   * or was cut off, so it may have run, may be running still, or may never have started.
+   */
+  outcome?: "not-run" | "unknown";
 }
+
+/** Media type of `POST /api/exec` when asked to send each ExecResult as its own JSON line, in order of completion. */
+export const EXEC_STREAM_TYPE = "application/x-ndjson";

@@ -1,6 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { FleetTick, NodeId, NodeUpdate, ServerMessage } from "../shared/types";
+import {
+  EXEC_STREAM_TYPE,
+  type ExecResult,
+  type FleetTick,
+  type NodeId,
+  type NodeUpdate,
+  type ServerMessage,
+} from "../shared/types";
 import { FleetBusyError, FleetCollector } from "./collector";
 import { NODES, NODE_IDS, SERVER_PORT } from "./config";
 import { ProbeError } from "./fabric-probe";
@@ -18,6 +25,7 @@ import { execTargets, isConfiguredNode } from "./targets";
 const DIST_DIR = path.resolve(import.meta.dir, "../dist");
 const MAX_TERMINALS = 8;
 const MAX_COMMAND_LENGTH = 4096;
+const EXEC_TIMEOUT_MS = 30_000;
 const MAX_REQUEST_BODY_BYTES = 64 * 1024;
 const MAX_WS_BACKLOG_BYTES = 4 * 1024 * 1024;
 
@@ -135,6 +143,46 @@ function broadcastTick(tick: FleetTick): void {
 
 collector = await FleetCollector.start(broadcastTick);
 
+function failedResult(nodeId: NodeId, reason: unknown): ExecResult {
+  const busy = reason instanceof FleetBusyError;
+  if (!busy) console.error(`Command failed on ${nodeId}:`, reason);
+  return {
+    nodeId,
+    sshHost: NODES[nodeId].sshHost,
+    exitCode: -1,
+    stdout: "",
+    stderr: busy ? reason.message : "internal error",
+    durationMs: 0,
+    truncated: false,
+    timedOut: false,
+    // Only a refusal at the limit proves that nothing was started.
+    outcome: busy ? "not-run" : "unknown",
+  };
+}
+
+/** Sends each node's result as one JSON line the moment that node finishes. */
+function streamExec(targets: readonly NodeId[], command: string): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  let connected = true;
+  return new ReadableStream({
+    async start(controller) {
+      await Promise.all(
+        targets.map(async (id) => {
+          const result = await collector
+            .execOnNode(id, command, EXEC_TIMEOUT_MS)
+            .catch((err) => failedResult(id, err));
+          if (connected) controller.enqueue(encoder.encode(`${JSON.stringify(result)}\n`));
+        })
+      );
+      if (connected) controller.close();
+    },
+    cancel() {
+      // The client left. Its commands still run to their own end or deadline; only the results are dropped.
+      connected = false;
+    },
+  });
+}
+
 async function handleApi(req: Request, url: URL): Promise<Response> {
   const route = `${req.method} ${url.pathname}`;
 
@@ -164,8 +212,20 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
     const targets = execTargets(NODE_IDS, body);
     if (!targets) return json({ error: "targets must be a nonempty array of configured node IDs" }, 400);
 
-    const results = await Promise.all(
-      targets.map((id) => collector.execOnNode(id, command, 30000))
+    if (req.headers.get("accept") === EXEC_STREAM_TYPE) {
+      return respond(streamExec(targets, command), 200, {
+        "Content-Type": EXEC_STREAM_TYPE,
+        "Cache-Control": "no-store",
+      });
+    }
+
+    const settled = await Promise.allSettled(
+      targets.map((id) => collector.execOnNode(id, command, EXEC_TIMEOUT_MS))
+    );
+    // An error status would hide every result, so it is only for a request that has none.
+    if (settled.every((outcome) => outcome.status === "rejected")) throw settled[0].reason;
+    const results = settled.map((outcome, i) =>
+      outcome.status === "fulfilled" ? outcome.value : failedResult(targets[i], outcome.reason)
     );
     return json({ command, results });
   }
@@ -189,6 +249,8 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
       logs: res.stdout || res.stderr,
       exitCode: res.exitCode,
       truncated: res.truncated,
+      timedOut: res.timedOut,
+      outcome: res.outcome,
     });
   }
 
@@ -223,7 +285,10 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
       nodeId: nodeParam,
       output: res.stdout || res.stderr,
       durationMs: res.durationMs,
+      exitCode: res.exitCode,
+      truncated: res.truncated,
       timedOut: res.timedOut,
+      outcome: res.outcome,
     });
   }
 
@@ -291,6 +356,9 @@ const server = Bun.serve<WsData>({
   port: SERVER_PORT,
   hostname: "127.0.0.1",
   maxRequestBodySize: MAX_REQUEST_BODY_BYTES,
+  // Bun cuts a response that is quiet for this long, 10 s by default. The slowest remote
+  // command is quiet for 35 s: EXEC_TIMEOUT_MS, then the backstop in runSsh.
+  idleTimeout: 60,
   async fetch(req, srv) {
     const url = new URL(req.url);
 
