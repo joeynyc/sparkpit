@@ -361,7 +361,8 @@ const server = Bun.serve<WsData>({
   hostname: "127.0.0.1",
   maxRequestBodySize: MAX_REQUEST_BODY_BYTES,
   // Bun cuts a response that is quiet for this long, 10 s by default. The slowest remote
-  // command is quiet for 35 s: EXEC_TIMEOUT_MS, then the backstop in runSsh.
+  // command is quiet for 35 s: EXEC_TIMEOUT_MS, then the backstop in runSsh. Also keep this
+  // above MAX_SILENCE_MS in src/api.ts, so that the page's own limit is the first to end a wait.
   idleTimeout: 60,
   async fetch(req, srv) {
     const url = new URL(req.url);

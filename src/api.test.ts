@@ -129,13 +129,13 @@ test("a server that goes silent without closing the connection is given up on", 
     expect((await stream.next()).value).toEqual([result("a")]);
     const waiting = stream.next().then(() => undefined, (err: unknown) => err);
     // As long as a node may take, then past the limit.
-    jest.advanceTimersByTime(35_000);
+    jest.advanceTimersByTime(45_000);
     expect(await Promise.race([waiting, Promise.resolve("still waiting")])).toBe("still waiting");
     jest.advanceTimersByTime(10_000);
     const error = await waiting;
     expect(error).toBeInstanceOf(Error);
     expect(error).not.toBeInstanceOf(RefusedError);
-    expect((error as Error).message).toBe("the server was silent for 45 s");
+    expect((error as Error).message).toBe("the server was silent for 55 s");
   } finally {
     jest.useRealTimers();
     server.stop(true);
