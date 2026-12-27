@@ -1,33 +1,47 @@
 import { HardDrive, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { NodeId, NodeSnapshot } from "../../shared/types";
-import { api, errorMessage } from "../api";
-import { type Ending, outputText } from "../utils/outcome";
+import { errorMessage, scanStorage } from "../api";
+import { outputText } from "../utils/outcome";
 
 interface StorageScan {
   nodeId: NodeId;
   output: string;
+  /** Nothing has arrived yet. */
   pending: boolean;
 }
 
 export function useStorageScan() {
   const [scan, setScan] = useState<StorageScan | null>(null);
+  // A later scan or CLOSE supersedes the one before, and frees its connection: browsers allow only six.
+  const latest = useRef<AbortController>(undefined);
 
   const inspect = async (nodeId: NodeId) => {
-    const request = { nodeId, output: "Scanning home directories and Docker disk usage over SSH…", pending: true };
-    setScan(request);
-    let output: string;
+    latest.current?.abort();
+    const request = new AbortController();
+    latest.current = request;
+    const show = (output: string) => {
+      if (latest.current === request) setScan({ nodeId, output, pending: false });
+    };
+    setScan({ nodeId, output: "Scanning home directories and Docker disk usage over SSH…", pending: true });
+    let found = "";
     try {
-      const res = await api<Ending & { output: string }>(`/api/storage/analyze?node=${nodeId}`);
-      output = outputText(res.output, res, "(no output)");
+      for await (const report of scanStorage(nodeId, request)) {
+        found = report.output;
+        show(report.running ? `${found}\n\n[still scanning…]` : outputText(found, report, "(no output)"));
+      }
     } catch (err) {
-      output = `Scan failed: ${errorMessage(err)}`;
+      show(`${found ? `${found}\n\n` : ""}Scan failed: ${errorMessage(err)}`);
     }
-    // A later scan or CLOSE supersedes this request.
-    setScan((current) => current === request ? { nodeId, output, pending: false } : current);
   };
 
-  return { scan, inspect, close: () => setScan(null) };
+  const close = () => {
+    latest.current?.abort();
+    latest.current = undefined;
+    setScan(null);
+  };
+
+  return { scan, inspect, close };
 }
 
 interface StorageInspectorProps {

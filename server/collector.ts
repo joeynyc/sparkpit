@@ -22,7 +22,7 @@ import { NODES, NODE_IDS } from "./config";
 import { planProbe, probeCommand, ProbeError, probeResult } from "./fabric-probe";
 import { sampleLocalHost } from "./local-host";
 import { redactSecrets } from "./redact";
-import { readCapped, retireSharedConnection, runSsh, sshCommandArgs } from "./ssh";
+import { type OnOutput, readCapped, retireSharedConnection, runSsh, sshCommandArgs } from "./ssh";
 
 const AGENT_SOURCE = new URL("./agent.py", import.meta.url);
 const PLAIN_AGENT_COMMAND = "python3 -u -";
@@ -555,7 +555,12 @@ export class FleetCollector {
   }
 
   /** Callers validate `id`: it must be a configured node. */
-  async execOnNode(id: NodeId, command: string, timeoutMs: number): Promise<ExecResult> {
+  async execOnNode(
+    id: NodeId,
+    command: string,
+    timeoutMs: number,
+    onOutput?: OnOutput
+  ): Promise<ExecResult> {
     this.checkForSleep();
     if (this.activeExecs[id] >= MAX_CONCURRENT_EXECS_PER_NODE) {
       throw new FleetBusyError(
@@ -575,7 +580,7 @@ export class FleetCollector {
           throw new FleetBusyError(`${this.nodes[id].label} was still reconnecting at the next pause; the command was not run`);
         }
       }
-      return { nodeId: id, sshHost, ...(await runSsh(sshHost, command, timeoutMs)) };
+      return { nodeId: id, sshHost, ...(await runSsh(sshHost, command, timeoutMs, onOutput)) };
     } finally {
       this.activeExecs[id]--;
     }

@@ -1,4 +1,4 @@
-import { EXEC_STREAM_TYPE, type ExecResult, type NodeId } from "../shared/types";
+import { EXEC_STREAM_TYPE, type ExecResult, type NodeId, type StorageReport } from "../shared/types";
 
 /** The server refused the request before acting on it. */
 export class RefusedError extends Error {}
@@ -42,6 +42,22 @@ function parseResult(line: string): ExecResult | null {
   }
 }
 
+/** Yields the lines that each chunk completes, if any. An unfinished last line is dropped. */
+async function* completeLines(body: ReadableStream<Uint8Array>): AsyncGenerator<string[]> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let partial = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return;
+    const lines = decoder.decode(value, { stream: true }).split("\n");
+    // A line can span many chunks: append to it, and hand it on only once it is complete.
+    lines[0] = partial + lines[0];
+    partial = lines.pop() ?? "";
+    yield lines;
+  }
+}
+
 /**
  * Runs a command on the nodes and yields results as nodes finish, several at once when they arrive together.
  * Rejects with RefusedError when the command was started nowhere. However else it ends, a node
@@ -67,24 +83,44 @@ export async function* execOnNodes(nodes: NodeId[], command: string): AsyncGener
       yield (await readJson<{ results: ExecResult[] }>(res)).results;
       return;
     }
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let partial = "";
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) return;
+    for await (const lines of completeLines(res.body)) {
       clearTimeout(timer);
       timer = setTimeout(giveUp, MAX_SILENCE_MS);
-      const lines = decoder.decode(value, { stream: true }).split("\n");
-      // A result can span many chunks: append to it, and parse only once its line is complete.
-      lines[0] = partial + lines[0];
-      partial = lines.pop() ?? "";
       const results = lines.map(parseResult).filter((result) => result !== null);
       if (results.length) yield results;
     }
   } catch (err) {
     // Chromium reports an aborted read in its own words instead of the reason.
     throw silence.signal.aborted ? silence.signal.reason : err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Scans a node's disk; each report replaces the one before. Aborting `request` ends only the wait for it. */
+export async function* scanStorage(nodeId: NodeId, request: AbortController): AsyncGenerator<StorageReport> {
+  // A scan is over long before this, so the server or the way to it must be gone.
+  const giveUp = () => request.abort(new Error(`no result after ${MAX_SILENCE_MS / 1000} s`));
+  const timer = setTimeout(giveUp, MAX_SILENCE_MS);
+  try {
+    const res = await fetch(`/api/storage/analyze?node=${nodeId}`, {
+      headers: { Accept: EXEC_STREAM_TYPE },
+      signal: request.signal,
+    });
+    if (!res.body || res.headers.get("content-type") !== EXEC_STREAM_TYPE) {
+      yield await readJson<StorageReport>(res);
+      return;
+    }
+    let report: StorageReport | undefined;
+    for await (const lines of completeLines(res.body)) {
+      for (const line of lines) {
+        report = JSON.parse(line) as StorageReport;
+        yield report;
+      }
+    }
+    if (!report || report.running) throw new Error("the server stopped answering");
+  } catch (err) {
+    throw request.signal.aborted ? request.signal.reason : err;
   } finally {
     clearTimeout(timer);
   }

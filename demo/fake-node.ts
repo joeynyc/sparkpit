@@ -480,7 +480,7 @@ const HOME_USAGE: [share: number, path: string][] = [
   [0.012, "/snap"],
 ];
 
-/** Answers each `;`-separated statement of the storage analysis: its echoed headers, `du` and `docker system df`. */
+/** Answers each line of the storage analysis (server/storage-scan.ts): its echoed headers, `du` and docker's table. */
 function storageReport(cmd: string): string {
   const { total, avail } = diskGib();
   const home = 0.86 * (total - avail);
@@ -497,12 +497,12 @@ function storageReport(cmd: string): string {
     ["Build Cache", "61", "0", "9.71GB", "9.71GB"],
   ];
   return cmd
-    .split(/;\s*/)
+    .split("\n")
     .flatMap((statement) => {
       const echoed = /^echo '(.*)'$/.exec(statement)?.[1];
       if (echoed !== undefined) return [echoed];
-      if (statement.includes("du -h")) return HOME_USAGE.map(([share, dir]) => `${human(home * share)}\t/home/user${dir}`);
-      if (statement.includes("docker system df")) {
+      if (/^du -h/.test(statement)) return HOME_USAGE.map(([share, dir]) => `${human(home * share)}\t/home/user${dir}`);
+      if (statement === "cat <&3") {
         return table.map(([type, ...cells]) => (type.padEnd(16) + cells.map((cell) => cell.padEnd(10)).join("")).trimEnd());
       }
       return [];
@@ -574,9 +574,11 @@ if (!TOPOLOGIES.includes(topology)) {
   await shell();
 } else {
   if (stateDir) appendFileSync(join(stateDir, "commands.log"), `${JSON.stringify({ host, command })}\n`);
-  while (stateDir && existsSync(join(stateDir, `hold-${host}`))) await Bun.sleep(20);
   const cmd = unwrap(command);
   const { text, exitCode } = answer(cmd);
+  // A disk scan reports each directory on stderr as it finds it, long before the sorted answer.
+  if (cmd.includes("du -h")) process.stderr.write(text.match(/^\S+\t.*\n/gm)?.reverse().join("") ?? "");
+  while (stateDir && existsSync(join(stateDir, `hold-${host}`))) await Bun.sleep(20);
   // A failing command writes to stderr; the caller's `2>&1` decides where that lands.
   (exitCode === 0 || cmd.includes("2>&1") ? process.stdout : process.stderr).write(`${text}\n`);
   process.exitCode = exitCode;
