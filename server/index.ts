@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { isatty } from "node:tty";
 import path from "node:path";
 import {
   EXEC_STREAM_TYPE,
@@ -10,8 +11,9 @@ import {
   type StorageReport,
 } from "../shared/types";
 import { FleetBusyError, FleetCollector } from "./collector";
-import { NODES, NODE_IDS, SERVER_PORT } from "./config";
+import { HISTORY_FILE, NODES, NODE_IDS, SERVER_PORT } from "./config";
 import { ProbeError } from "./fabric-probe";
+import { loadHistory, saveHistory } from "./history-file";
 import {
   type AccessDenial,
   checkAccess,
@@ -33,6 +35,8 @@ const SCAN_TIMEOUT_MS = 25_000;
 const SCAN_REPORT_INTERVAL_MS = 100;
 const MAX_REQUEST_BODY_BYTES = 64 * 1024;
 const MAX_WS_BACKLOG_BYTES = 4 * 1024 * 1024;
+/** Quitting waits no longer than this for a slow disk; without the save, charts start empty. */
+const HISTORY_SAVE_LIMIT_MS = 1000;
 
 type WsData =
   | { kind: "telemetry"; sparseNodes: boolean }
@@ -149,7 +153,7 @@ function broadcastTick(tick: FleetTick): void {
   }
 }
 
-collector = await FleetCollector.start(broadcastTick);
+collector = await FleetCollector.start(broadcastTick, loadHistory(HISTORY_FILE, NODES));
 
 function failedResult(nodeId: NodeId, reason: unknown): ExecResult {
   const busy = reason instanceof FleetBusyError;
@@ -539,10 +543,19 @@ console.log(`SparkPit Control Plane listening on http://127.0.0.1:${server.port}
 console.log("Open this link once to authorize your browser:");
 console.log(`  http://127.0.0.1:${server.port}/auth?token=${policy.token}`);
 
-function shutdown(): void {
+let stopping = false;
+async function shutdown(): Promise<void> {
+  if (stopping) return; // one Ctrl-C can arrive twice, from the terminal and from `bun run`
+  stopping = true;
   collector.stop();
   server.stop();
+  await Promise.race([
+    saveHistory(HISTORY_FILE, NODES, collector.getPayload().history),
+    Bun.sleep(HISTORY_SAVE_LIMIT_MS),
+  ]);
   process.exit(0);
 }
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
+// The terminal window was closed. A handler would undo `nohup`, which leaves no terminal here.
+if (isatty(0) && isatty(1)) process.on("SIGHUP", shutdown);

@@ -45,6 +45,13 @@ test("drops the oldest points once the window is full", () => {
   expect(utils(next.history["spark-0"])).toEqual([3, 4, 5]);
 });
 
+test("drops points older than the window after a pause, however few there are", () => {
+  const at = (ts: number) => ({ ...point(1), ts });
+  const state = { ...stateWith([], []), history: { "spark-0": [at(1000), at(2000), at(3000)] } };
+  const next = applyTick(state, { ...tickWith([], []), points: { "spark-0": [at(302_000)] } });
+  expect(next.history["spark-0"].map((p) => p.ts)).toEqual([3000, 302_000]);
+});
+
 test("does not mutate the previous state", () => {
   const prev = stateWith([1], []);
   applyTick(prev, tickWith([2], []));

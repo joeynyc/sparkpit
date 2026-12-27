@@ -1,6 +1,6 @@
 import { isIPv4 } from "node:net";
 import { DISK_CRITICAL_PCT, DISK_WARN_PCT } from "../shared/disk";
-import { HISTORY_LIMIT, hasReading } from "../shared/fleet-state";
+import { expiredPoints, hasReading } from "../shared/fleet-state";
 import type {
   AgentSource,
   AlertItem,
@@ -153,7 +153,6 @@ async function pingOnce(ip: string): Promise<number | null> {
 
 export class FleetCollector {
   private nodes = perNode(emptySnapshot);
-  private history = perNode<HistoryPoint[]>(() => []);
   /** Points recorded since the last tick was sent. */
   private pendingPoints = perNode<HistoryPoint[]>(() => []);
   private dirtyNodes = new Set<NodeId>();
@@ -190,15 +189,20 @@ export class FleetCollector {
   private constructor(
     private readonly onTick: (tick: FleetTick) => void,
     private readonly agentSource: string,
-    private localHost: LocalHostSnapshot
+    private localHost: LocalHostSnapshot,
+    private readonly history: Record<NodeId, HistoryPoint[]>
   ) {}
 
-  /** Connects to each configured node and starts emitting periodic ticks. */
-  static async start(onTick: (tick: FleetTick) => void): Promise<FleetCollector> {
+  /** Connects to each configured node and starts emitting periodic ticks. New points are added to `history`. */
+  static async start(
+    onTick: (tick: FleetTick) => void,
+    history: Record<NodeId, HistoryPoint[]> = perNode(() => [])
+  ): Promise<FleetCollector> {
     const collector = new FleetCollector(
       onTick,
       await Bun.file(AGENT_SOURCE).text(),
-      await sampleLocalHost()
+      await sampleLocalHost(),
+      history
     );
     for (const id of NODE_IDS) void collector.streamNode(id);
     collector.timers.push(
@@ -473,7 +477,8 @@ export class FleetCollector {
     this.pendingPoints[id].push(point);
     const history = this.history[id];
     history.push(point);
-    if (history.length > HISTORY_LIMIT) history.splice(0, history.length - HISTORY_LIMIT);
+    const expired = expiredPoints(history);
+    if (expired > 0) history.splice(0, expired);
 
     // It runs once, so it waits for the interfaces it measures.
     if (
@@ -481,7 +486,11 @@ export class FleetCollector {
       NODE_IDS.every((key) => this.nodes[key].connected && hasReading(this.nodes[key], "interfaces"))
     ) {
       this.initialProbePending = false;
-      this.runFabricProbe(NODE_IDS[0], NODE_IDS[1]).catch((err) => console.warn("Initial fabric probe failed:", err));
+      this.runFabricProbe(NODE_IDS[0], NODE_IDS[1]).catch(async (err) => {
+        // Ctrl-C also ends the ssh running the probe, and that can be noticed before the quit itself.
+        await Bun.sleep(TICK_MS);
+        if (!this.stopped) console.warn("Initial fabric probe failed:", err);
+      });
     }
   }
 

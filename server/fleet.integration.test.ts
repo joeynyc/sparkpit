@@ -143,6 +143,7 @@ exec '${demoBin}/ssh' "$@"
       SPARKPIT_CONFIG: config,
       SPARKPIT_PORT: String(port),
       SPARKPIT_TOKEN: TOKEN,
+      XDG_CACHE_HOME: stateDir,
       FAKE_FLEET_SIZE: String(size),
       FAKE_TOPOLOGY: topology,
       FAKE_INTERVAL_MS: String(intervalMs),

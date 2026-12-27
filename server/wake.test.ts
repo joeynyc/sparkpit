@@ -179,7 +179,7 @@ test("after a sleep the node goes offline at once and reconnects without waiting
   expect(node().connected).toBe(true);
   const sent = ticks.length;
 
-  await jump(HOUR_MS);
+  await jump(60_000);
   expect(ticks[sent].nodes["spark-0"]).toMatchObject({ connected: false, error: expect.stringContaining("pause") });
   expect(streams()[0].signals).toEqual(["SIGKILL"]);
   expect(stops()).toHaveLength(1);
@@ -198,7 +198,7 @@ test("after a sleep the node goes offline at once and reconnects without waiting
   expect(node()).toMatchObject({ connected: true, error: null });
   expect(readings()).toEqual([1, 1, 1, 2]);
   const times = collector.getPayload().history["spark-0"].map((point) => point.ts);
-  expect(times[3] - times[2]).toBeGreaterThanOrEqual(HOUR_MS);
+  expect(times[3] - times[2]).toBeGreaterThanOrEqual(60_000);
   collector.stop();
 });
 
@@ -372,7 +372,7 @@ test("a node that stops reporting while ssh stays connected is shown offline, an
   expect(node()).toMatchObject({ connected: false, error: expect.stringContaining("SSH is still connected") });
 
   // It is only shown: a restart would leave one more stuck agent on the node each time.
-  await pass(HOUR_MS / 6);
+  await pass(240_000);
   expect(streams()).toHaveLength(1);
   expect(streams()[0].signals).toEqual([]);
   expect(stops()).toHaveLength(0);

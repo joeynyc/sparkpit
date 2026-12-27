@@ -169,6 +169,7 @@ SparkPit can run commands on your Sparks, so it is locked down:
 - **Other websites cannot use it.** Requests whose `Origin` or `Host` is not SparkPit itself are refused, which blocks cross-site requests, cross-site WebSocket connections and DNS rebinding. No CORS headers are sent.
 - **SSH host keys are checked.** A Spark whose key is unknown or has changed is refused, not trusted.
 - **No passwords or keys are stored.** Logging in is left to your own `ssh` and `~/.ssh/config`.
+- **Chart history stays on your computer.** When you quit, the last five minutes of chart numbers and the SSH names of your Sparks are saved in `~/.cache/sparkpit` (or `$XDG_CACHE_HOME/sparkpit`), readable only by you, so a restart does not empty the charts. Deleting that folder is harmless.
 - **Commands have limits.** A command is stopped on the Spark after a time limit (30 seconds for commands you type, less for built-in actions). Output is capped at 256 KB, with at most 4 commands at once per Spark and 8 open terminals.
 - **Secrets are hidden.** Values that look like passwords or tokens in a process's command line are masked before they reach the browser.
 - **Nothing is loaded from the internet.** Fonts and scripts are served from your computer under a strict Content-Security-Policy.
