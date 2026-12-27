@@ -94,6 +94,7 @@ function FleetDeck({ fleet, status }: { fleet: FleetStatePayload; status: LinkSt
     (total, node) => total + node.containers.filter((c) => c.state === "running").length,
     0
   );
+  const dockerNodes = online.filter((node) => hasReading(node, "containers")).length;
   const links = fabricLinks(nodes);
 
   return (
@@ -120,7 +121,7 @@ function FleetDeck({ fleet, status }: { fleet: FleetStatePayload; status: LinkSt
               }}
             >
               <Icon size={13} /> {label}
-              {id === "workloads" && <span className="nav-badge">{online.some((node) => hasReading(node, "containers")) ? runningContainers : "—"}</span>}
+              {id === "workloads" && <span className="nav-badge">{dockerNodes === 0 ? "—" : `${runningContainers}${dockerNodes < online.length ? "+" : ""}`}</span>}
             </button>
           ))}
         </nav>

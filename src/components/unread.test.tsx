@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { NodeSnapshot } from "../../shared/types";
 import { NodeCard } from "./NodeCard";
 import { SummaryRibbon } from "./SummaryRibbon";
+import { WorkloadsView } from "./WorkloadsView";
 
 const GIB = 1024 ** 3;
 
@@ -40,8 +41,13 @@ test("totals leave out values that were never read, and say so", () => {
   const mixed = ribbon([node("a"), unread], 1);
   expect(mixed).toContain("80.0% MEAN · 1/2 NODES REPORTING");
   expect(mixed).toContain("50.0 W SUM · 1/2 NODES REPORTING");
-  expect(mixed).toContain("GPU ALLOC 40.0 GB");
+  expect(mixed).toContain("GPU ALLOC 40.0 GB · 1/2 NODES REPORTING");
   expect(mixed).toContain("1 / 1 1/2 NODES REPORTING");
+
+  const noGpu = { ...unread, stale: { gpu: null, interfaces: null } };
+  const partial = ribbon([node("a"), noGpu], 1);
+  expect(partial).toContain("0 GPU PROCESSES · 1/2 NODES REPORTING");
+  expect(partial).toContain("FABRIC FLOW 0 B/s 1/2 NODES REPORTING");
 
   const none = ribbon([unread], 0);
   expect(none).toContain("CLUSTER GPU LOAD No data");
@@ -57,6 +63,14 @@ test("the card shows a GPU that was never read as unknown, not as zero", () => {
   expect(shown).toContain("GPU POWER DRAW -- W");
   expect(shown).toContain("GPU Compute -- Host Active --");
   expect(shown).not.toMatch(/ 0%| 0 MHz| 0°C| 0\.0 W/);
+});
+
+test("the Workloads tab names the nodes it has no reading from", () => {
+  const nodes = { a: node("a"), new: { ...unread, stale: { containers: null, topProcesses: null, ports: null } } };
+  const shown = text(renderToStaticMarkup(<WorkloadsView nodes={nodes} />));
+  expect(shown).toContain("Containers not read yet: new");
+  expect(shown).toContain("-- TCP LISTENERS");
+  expect(shown.split("Processes not read yet.")).toHaveLength(2);
 });
 
 test("old readings and real zeros are still shown", () => {
