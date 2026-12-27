@@ -10,16 +10,26 @@ type TerminalFrame = { type: "output"; data: string } | { type: "exit"; code: nu
 
 interface SshTerminalPaneProps {
   node: NodeSnapshot;
+  visible: boolean;
+  requested: boolean;
   onSocketChange: (id: NodeId, socket: WebSocket | undefined) => void;
   onClose: () => void;
 }
 
-function SshTerminalPane({ node, onSocketChange, onClose }: SshTerminalPaneProps) {
+function SshTerminalPane({ node, visible, requested, onSocketChange, onClose }: SshTerminalPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [status, setStatus] = useState<"connecting" | "live" | "closed">("connecting");
   const [session, setSession] = useState(0);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `session` is the reconnect trigger
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only coming back to the view replaces an ended shell
+  useEffect(() => {
+    if (visible && status === "closed") setSession((s) => s + 1);
+  }, [visible]);
+
+  useEffect(() => {
+    if (requested) containerRef.current?.scrollIntoView({ block: "nearest" });
+  }, [requested]);
+
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -44,6 +54,7 @@ function SshTerminalPane({ node, onSocketChange, onClose }: SshTerminalPaneProps
     term.loadAddon(fit);
     term.open(el);
     fit.fit();
+    if (session > 0) term.writeln("\x1b[33m[Previous SSH session ended. This is a new one.]\x1b[0m");
 
     const ws = new WebSocket(`ws://${window.location.host}/ws/terminal?node=${encodeURIComponent(node.id)}`);
     setStatus("connecting");
@@ -132,19 +143,22 @@ const DEFAULT_COMMAND =
 
 interface OpsTerminalViewProps {
   nodes: Record<NodeId, NodeSnapshot>;
-  initialNodeId?: NodeId;
+  /** False while another tab is shown. The view stays mounted so that its shells and results survive. */
+  visible: boolean;
+  /** The node whose SSH button led here; undefined after arriving from the nav. */
+  requestedNodeId?: NodeId;
 }
 
-export default function OpsTerminalView({ nodes, initialNodeId }: OpsTerminalViewProps) {
+export default function OpsTerminalView({ nodes, visible, requestedNodeId }: OpsTerminalViewProps) {
   const nodeIds = Object.keys(nodes);
   const [openIds, setOpenIds] = useState<NodeId[]>(() => {
-    if (initialNodeId !== undefined) return nodeIds.filter((id) => id === initialNodeId);
+    if (requestedNodeId !== undefined) return nodeIds.filter((id) => id === requestedNodeId);
     return nodeIds.length <= 2 ? nodeIds : [];
   });
   const [command, setCommand] = useState(DEFAULT_COMMAND);
   // Independent of the open panes: a command goes to the whole fleet unless a node was singled out.
   const [targets, setTargets] = useState<NodeId[]>(() =>
-    initialNodeId !== undefined ? nodeIds.filter((id) => id === initialNodeId) : nodeIds
+    requestedNodeId !== undefined ? nodeIds.filter((id) => id === requestedNodeId) : nodeIds
   );
   const [running, setRunning] = useState(false);
   const [results, setResults] = useState<ExecResult[]>([]);
@@ -155,6 +169,14 @@ export default function OpsTerminalView({ nodes, initialNodeId }: OpsTerminalVie
     if (!socket) setSyncInput("");
     setSockets((prev) => prev[id] === socket ? prev : { ...prev, [id]: socket });
   }, []);
+
+  // On a later visit the requested pane joins the open ones, and commands go to that node only.
+  useEffect(() => {
+    if (requestedNodeId === undefined) return;
+    setOpenIds((prev) => prev.includes(requestedNodeId) ? prev : [...prev, requestedNodeId]);
+    setTargets([requestedNodeId]);
+    setSyncInput("");
+  }, [requestedNodeId]);
 
   const paneIds = nodeIds.filter((id) => openIds.includes(id));
   const recipients = paneIds.map((id) => sockets[id]).filter((ws): ws is WebSocket => ws !== undefined);
@@ -355,7 +377,14 @@ export default function OpsTerminalView({ nodes, initialNodeId }: OpsTerminalVie
 
       <div className="fleet-grid">
         {paneIds.map((id) => (
-          <SshTerminalPane key={id} node={nodes[id]} onSocketChange={onSocketChange} onClose={() => togglePane(id)} />
+          <SshTerminalPane
+            key={id}
+            node={nodes[id]}
+            visible={visible}
+            requested={id === requestedNodeId}
+            onSocketChange={onSocketChange}
+            onClose={() => togglePane(id)}
+          />
         ))}
       </div>
     </div>

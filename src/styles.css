@@ -1145,6 +1145,8 @@ body {
 /* Terminal & Broadcast Console */
 .terminal-shell {
   height: 430px;
+  /* Scrolling to a terminal also shows its header, clear of the top bar. */
+  scroll-margin: 110px 0 16px;
   background: #06080b;
   padding: 6px;
 }
