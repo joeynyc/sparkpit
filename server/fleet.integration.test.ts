@@ -627,6 +627,29 @@ test(
 );
 
 test(
+  "a list sent between samples clears the containers' unread mark, even if the list looks the same",
+  async () => {
+    const fleet = await startFleet(1, "ring", 200, { gpu: null, containers: null });
+    const unread = await fleet.state();
+    expect(unread.nodes["spark-0"].stale).toEqual({ gpu: null, containers: null });
+
+    // From here on the node sends only this list, so no sample can clear the mark.
+    const { containers } = unread.nodes["spark-0"];
+    const file = path.join(fleet.stateDir, "lines");
+    writeFileSync(file, `${JSON.stringify({ containers })}\n`);
+    renameSync(file, path.join(fleet.stateDir, `lines-${fleet.hosts[0]}`));
+
+    const read = await until("the mark to clear", async () => {
+      const state = await fleet.state();
+      return !("containers" in (state.nodes["spark-0"].stale ?? {})) && state;
+    });
+    expect(read.nodes["spark-0"]).toMatchObject({ containers, stale: { gpu: null } });
+    expect(read.alerts.find((alert) => alert.kind === "stale")?.detail).toBe("GPU: no data yet");
+  },
+  TEST_TIMEOUT_MS
+);
+
+test(
   "the automatic probe of a pair waits until both nodes' interfaces were read",
   async () => {
     const fleet = await startFleet(2, "ring", 200, { stale: { interfaces: null } });

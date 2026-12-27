@@ -379,8 +379,12 @@ export class FleetCollector {
   private updateContainers(id: NodeId, containers: ContainerInfo[]): void {
     const node = this.nodes[id];
     const json = JSON.stringify(containers);
-    if (!node.connected || !Array.isArray(containers) || json === this.slowJson[id].containers) return;
+    // The agent sends a list only after reading it, so an "unread" or "old" mark no longer holds.
+    const { containers: mark, ...stale } = node.stale ?? {};
+    if (!node.connected || !Array.isArray(containers)) return;
+    if (json === this.slowJson[id].containers && mark === undefined) return;
     node.containers = containers;
+    node.stale = stale;
     this.slowJson[id].containers = json;
     this.dirtyNodes.add(id);
     this.flush();
