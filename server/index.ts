@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { isatty } from "node:tty";
 import path from "node:path";
 import type { FleetTick, NodeId, NodeUpdate, ServerMessage } from "../shared/types";
 import { FleetBusyError, FleetCollector } from "./collector";
@@ -21,7 +22,8 @@ const MAX_TERMINALS = 8;
 const MAX_COMMAND_LENGTH = 4096;
 const MAX_REQUEST_BODY_BYTES = 64 * 1024;
 const MAX_WS_BACKLOG_BYTES = 4 * 1024 * 1024;
-const HISTORY_SAVE_INTERVAL_MS = 30_000;
+/** Quitting waits no longer than this for a slow disk; without the save, charts start empty. */
+const HISTORY_SAVE_LIMIT_MS = 1000;
 
 type WsData =
   | { kind: "telemetry"; sparseNodes: boolean }
@@ -360,15 +362,19 @@ console.log(`SparkPit Control Plane listening on http://127.0.0.1:${server.port}
 console.log("Open this link once to authorize your browser:");
 console.log(`  http://127.0.0.1:${server.port}/auth?token=${policy.token}`);
 
-const saveCharts = () => saveHistory(HISTORY_FILE, NODES, collector.getPayload().history);
-// A crash, a closed terminal window or a `bun --watch` restart never reaches shutdown().
-setInterval(saveCharts, HISTORY_SAVE_INTERVAL_MS);
-
-function shutdown(): void {
+let stopping = false;
+async function shutdown(): Promise<void> {
+  if (stopping) return; // one Ctrl-C can arrive twice, from the terminal and from `bun run`
+  stopping = true;
   collector.stop();
   server.stop();
-  saveCharts();
+  await Promise.race([
+    saveHistory(HISTORY_FILE, NODES, collector.getPayload().history),
+    Bun.sleep(HISTORY_SAVE_LIMIT_MS),
+  ]);
   process.exit(0);
 }
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
+// The terminal window was closed. A handler would undo `nohup`, which leaves no terminal here.
+if (isatty(0) && isatty(1)) process.on("SIGHUP", shutdown);

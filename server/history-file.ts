@@ -25,21 +25,22 @@ interface HistoryFile {
   nodes: Record<NodeId, { sshHost: string; points: HistoryPoint[] }>;
 }
 
-let warned = false;
-
 /** Never throws: without the file, charts just start empty. */
-export function saveHistory(file: string, nodes: Roster, history: Record<NodeId, HistoryPoint[]>): void {
+export async function saveHistory(
+  file: string,
+  nodes: Roster,
+  history: Record<NodeId, HistoryPoint[]>
+): Promise<void> {
   const saved: HistoryFile = { version: VERSION, nodes: {} };
   for (const [id, { sshHost }] of Object.entries(nodes)) saved.nodes[id] = { sshHost, points: history[id] };
   const partial = `${file}.tmp`;
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(partial, JSON.stringify(saved), { mode: 0o600 });
+    await fs.promises.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+    await fs.promises.writeFile(partial, JSON.stringify(saved), { mode: 0o600 });
     // A reader, or a crash halfway, sees the old file or the new one, never part of one.
-    fs.renameSync(partial, file);
+    await fs.promises.rename(partial, file);
   } catch (err) {
-    if (!warned) console.warn(`Chart history cannot be saved: ${err instanceof Error ? err.message : err}`);
-    warned = true;
+    console.warn(`Chart history was not saved: ${err instanceof Error ? err.message : err}`);
   }
 }
 
