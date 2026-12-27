@@ -3,7 +3,7 @@
  * and checks it through its public HTTP and WebSocket API at several fleet sizes.
  */
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { applyTick } from "../shared/fleet-state";
@@ -28,6 +28,8 @@ interface Fleet {
   api(route: string, body?: unknown): Promise<Response>;
   state(): Promise<FleetStatePayload>;
   telemetry(sparse?: boolean): WebSocket;
+  /** A terminal on the first node. `acks` announces a client that acknowledges output. */
+  terminal(acks: boolean): WebSocket;
   /** Hosts that were handed a one-shot command containing `marker`. */
   received(marker: string): string[];
 }
@@ -62,11 +64,15 @@ const offlineNodes = (state: FleetStatePayload) =>
 const connectedNodes = (state: FleetStatePayload) =>
   Object.values(state.nodes).filter((node) => node.connected).map((node) => node.id);
 
-/** Starts the server on a free port with `size` fake nodes and waits until all of them report. */
+/**
+ * Starts the server on a free port with `size` fake nodes and waits until all of them report.
+ * `paneCommand` replaces the fake shell in terminals; its process ID is written to `pane.pid`.
+ */
 async function startFleet(
   size: number,
   topology: "ring" | "mesh" | "switch",
-  intervalMs = 200
+  intervalMs = 200,
+  paneCommand?: string
 ): Promise<Fleet> {
   const stateDir = mkdtempSync(path.join(tmpdir(), "sparkpit-fleet-"));
   const port = freePort();
@@ -74,6 +80,20 @@ async function startFleet(
   const hosts = ids.map((_, i) => `demo-spark-${i + 1}`);
   const config = path.join(stateDir, "fleet.json");
   writeFileSync(config, JSON.stringify({ nodes: Object.fromEntries(ids.map((id, i) => [id, { sshHost: hosts[i] }])) }));
+
+  const demoBin = path.join(REPO, "demo/bin");
+  const paneBin = path.join(stateDir, "bin");
+  if (paneCommand) {
+    mkdirSync(paneBin);
+    writeFileSync(
+      path.join(paneBin, "ssh"),
+      `#!/bin/sh
+if [ "$1" = -tt ]; then echo $$ > '${stateDir}/pane.pid'; exec ${paneCommand}; fi
+exec '${demoBin}/ssh' "$@"
+`,
+      { mode: 0o755 }
+    );
+  }
 
   // A developer's own SPARK<n>_HOST or SPARKPIT_* settings must not reach the server under test.
   const inherited = Object.fromEntries(
@@ -84,7 +104,7 @@ async function startFleet(
     env: {
       ...inherited,
       // demo/bin shadows ssh and ping; its ssh wrapper needs `bun` on the path.
-      PATH: [path.join(REPO, "demo/bin"), path.dirname(process.execPath), process.env.PATH].join(path.delimiter),
+      PATH: [paneBin, demoBin, path.dirname(process.execPath), process.env.PATH].join(path.delimiter),
       SPARKPIT_CONFIG: config,
       SPARKPIT_PORT: String(port),
       SPARKPIT_TOKEN: TOKEN,
@@ -117,6 +137,8 @@ async function startFleet(
     state: async () => (await (await fleet.api("/api/state")).json()) as FleetStatePayload,
     telemetry: (sparse = false) =>
       new HeaderWebSocket(`ws://127.0.0.1:${port}/ws/telemetry${sparse ? "?sparse=1" : ""}`, { headers }),
+    terminal: (acks) =>
+      new HeaderWebSocket(`ws://127.0.0.1:${port}/ws/terminal?node=${ids[0]}${acks ? "&ack=1" : ""}`, { headers }),
     received(marker) {
       const log = path.join(stateDir, "commands.log");
       if (!existsSync(log)) return [];
@@ -420,3 +442,121 @@ test(
   },
   TEST_TIMEOUT_MS
 );
+
+/** What `seq 1 <last>` prints through a terminal. */
+const seqOutput = (last: number) => Array.from({ length: last }, (_, i) => `${i + 1}\r\n`).join("");
+
+/** Collects a terminal's output. Nothing is acknowledged unless `acknowledge` is called. */
+function readTerminal(socket: WebSocket) {
+  const terminal = {
+    text: "",
+    exitCode: undefined as number | undefined,
+    acknowledge: () => socket.send(JSON.stringify({ type: "ack", data: terminal.text.length })),
+    onOutput: () => {},
+  };
+  socket.onmessage = (event) => {
+    const frame = JSON.parse(String(event.data)) as { type: string; data: string; code: number };
+    if (frame.type === "exit") {
+      terminal.exitCode = frame.code;
+    } else {
+      terminal.text += frame.data;
+      terminal.onOutput();
+    }
+  };
+  return terminal;
+}
+
+/** Process state as `ps` prints it ("T" means stopped), or "" once the process is gone. */
+const processState = (pid: string) =>
+  Bun.spawnSync(["ps", "-o", "stat=", "-p", pid]).stdout.toString().trim();
+
+/** Resolves to the process ID of the terminal's ssh once that is stopped. */
+const untilPaused = (fleet: Fleet) =>
+  until("the terminal's ssh to be paused", async () => {
+    const file = path.join(fleet.stateDir, "pane.pid");
+    const pid = existsSync(file) && readFileSync(file, "utf8").trim();
+    return pid && processState(pid).startsWith("T") && pid;
+  });
+
+test(
+  "a terminal flood waits for a slow reader and loses nothing",
+  async () => {
+    const last = 3_000_000; // 25 MB: more than the server's socket queue holds
+    const fleet = await startFleet(1, "ring", 1500, `seq 1 ${last}`);
+    const socket = fleet.terminal(true);
+    const terminal = readTerminal(socket);
+    try {
+      await untilPaused(fleet);
+      expect(terminal.text.length).toBeLessThan(2 * 1024 * 1024);
+      terminal.onOutput = terminal.acknowledge;
+      terminal.acknowledge();
+      await until("the end of the output", async () => terminal.exitCode !== undefined);
+      expect(terminal.exitCode).toBe(0);
+      // Not toBe(text): a failure would print 25 MB.
+      expect(terminal.text === seqOutput(last)).toBe(true);
+    } finally {
+      socket.close();
+    }
+  },
+  TEST_TIMEOUT_MS
+);
+
+test(
+  "a terminal client that never acknowledges is never paused",
+  async () => {
+    const last = 200_000; // 1.5 MB: far above the pause limit, well within the socket queue
+    const fleet = await startFleet(1, "ring", 1500, `seq 1 ${last}`);
+    const socket = fleet.terminal(false);
+    const terminal = readTerminal(socket);
+    try {
+      await until("the end of the output", async () => terminal.exitCode !== undefined);
+      expect(terminal.exitCode).toBe(0);
+      expect(terminal.text === seqOutput(last)).toBe(true);
+    } finally {
+      socket.close();
+    }
+  },
+  TEST_TIMEOUT_MS
+);
+
+test(
+  "a hidden tab that parses nothing does not hold up the command, and still gets its end",
+  async () => {
+    const last = 3_000_000;
+    const fleet = await startFleet(1, "ring", 1500, `seq 1 ${last}`);
+    const socket = fleet.terminal(true);
+    const terminal = readTerminal(socket);
+    socket.onopen = () => socket.send(JSON.stringify({ type: "hidden", data: true }));
+    try {
+      await until("the end of the output", async () => terminal.exitCode !== undefined);
+      expect(terminal.text.length).toBeLessThan(9 * 1024 * 1024);
+      expect(terminal.text.includes("Output skipped")).toBe(true);
+      expect(terminal.text.slice(-18)).toBe(`${last - 1}\r\n${last}\r\n`);
+    } finally {
+      socket.close();
+    }
+  },
+  TEST_TIMEOUT_MS
+);
+
+for (const [what, end] of [
+  ["the tab closes", async (socket: WebSocket) => socket.close()],
+  ["the server shuts down", async () => stopFleet?.()],
+] as const) {
+  test(
+    `no stopped ssh stays behind when ${what} while it is paused`,
+    async () => {
+      const fleet = await startFleet(1, "ring", 1500, "seq 1 100000000");
+      const socket = fleet.terminal(true);
+      readTerminal(socket);
+      try {
+        const pid = await untilPaused(fleet);
+        await end(socket);
+        await until("the terminal's ssh to exit", async () => processState(pid) === "");
+      } finally {
+        socket.close();
+      }
+    },
+    TEST_TIMEOUT_MS
+  );
+}

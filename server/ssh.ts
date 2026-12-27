@@ -36,7 +36,9 @@ export function sshCommandArgs(host: string, remoteCommand: string): string[] {
 }
 
 export function sshTerminalArgs(host: string): string[] {
-  return ["ssh", "-tt", "-o", "ServerAliveInterval=10", "--", assertSafeSshHost(host)];
+  // Never shares a connection, even if the user's ssh config says so: flow control stops this process,
+  // which would freeze every other session of a shared master.
+  return ["ssh", "-tt", "-o", "ServerAliveInterval=10", "-o", "ControlPath=none", "--", assertSafeSshHost(host)];
 }
 
 interface CappedText {

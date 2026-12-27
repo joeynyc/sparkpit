@@ -8,6 +8,9 @@ import { errorMessage, postJson } from "../api";
 
 type TerminalFrame = { type: "output"; data: string } | { type: "exit"; code: number };
 
+/** Characters parsed between two acknowledgements. The server resumes ssh below twice this many. */
+const ACK_EVERY = 32 * 1024;
+
 interface SshTerminalPaneProps {
   node: NodeSnapshot;
   onSocketChange: (id: NodeId, socket: WebSocket | undefined) => void;
@@ -45,7 +48,7 @@ function SshTerminalPane({ node, onSocketChange, onClose }: SshTerminalPaneProps
     term.open(el);
     fit.fit();
 
-    const ws = new WebSocket(`ws://${window.location.host}/ws/terminal?node=${encodeURIComponent(node.id)}`);
+    const ws = new WebSocket(`ws://${window.location.host}/ws/terminal?node=${encodeURIComponent(node.id)}&ack=1`);
     setStatus("connecting");
 
     const syncSize = () => {
@@ -55,15 +58,33 @@ function SshTerminalPane({ node, onSocketChange, onClose }: SshTerminalPaneProps
       }
     };
 
+    // The server pauses ssh while too much output is unacknowledged. Counts are totals for the session.
+    let parsed = 0;
+    let acked = 0;
+    const acknowledge = () => {
+      if (parsed - acked < ACK_EVERY || ws.readyState !== WebSocket.OPEN) return;
+      acked = parsed;
+      ws.send(JSON.stringify({ type: "ack", data: parsed }));
+    };
+    // Browsers slow a hidden tab's parsing down, so the server must not pause ssh for one.
+    const syncHidden = () => {
+      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "hidden", data: document.hidden }));
+    };
+
     ws.onopen = () => {
       setStatus("live");
       onSocketChange(node.id, ws);
       syncSize();
+      syncHidden();
     };
     ws.onmessage = (ev) => {
       const frame = JSON.parse(ev.data) as TerminalFrame;
       if (frame.type === "output") {
-        term.write(frame.data);
+        const { length } = frame.data;
+        term.write(frame.data, () => {
+          parsed += length;
+          acknowledge();
+        });
       } else {
         term.writeln(`\r\n\x1b[31m[SSH session exited with code ${frame.code}]\x1b[0m`);
         setStatus("closed");
@@ -81,9 +102,11 @@ function SshTerminalPane({ node, onSocketChange, onClose }: SshTerminalPaneProps
     });
     const resizeObserver = new ResizeObserver(syncSize);
     resizeObserver.observe(el);
+    document.addEventListener("visibilitychange", syncHidden);
 
     return () => {
       resizeObserver.disconnect();
+      document.removeEventListener("visibilitychange", syncHidden);
       input.dispose();
       ws.onopen = null;
       ws.onmessage = null;
