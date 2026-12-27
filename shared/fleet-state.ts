@@ -1,7 +1,20 @@
-import type { FleetStatePayload, FleetTick, HistoryPoint, NodeId } from "./types";
+import type { AgentSource, FleetStatePayload, FleetTick, HistoryPoint, NodeId, NodeSnapshot } from "./types";
 
 /** Rolling window kept per node: five minutes at one sample per second. */
 export const HISTORY_LIMIT = 300;
+export const HISTORY_WINDOW_MS = HISTORY_LIMIT * 1000;
+
+/** How many of the oldest points no longer belong to the window that ends at the newest one. */
+export function expiredPoints(points: readonly HistoryPoint[], limit = HISTORY_LIMIT): number {
+  let expired = Math.max(0, points.length - limit);
+  while (expired < points.length && points[expired].ts <= points[points.length - 1].ts - HISTORY_WINDOW_MS) expired++;
+  return expired;
+}
+
+/** False while the node's values from this source are placeholders, not readings. */
+export function hasReading(node: Pick<NodeSnapshot, "stale">, source: AgentSource): boolean {
+  return node.stale?.[source] !== null;
+}
 
 /** Folds a tick into the previous state, appending its points and trimming to the window. */
 export function applyTick(
@@ -18,7 +31,8 @@ export function applyTick(
   for (const [id, added] of Object.entries(tick.points)) {
     const prior = state.history[id] ?? [];
     const merged = added.length > 0 ? [...prior, ...added] : prior;
-    history[id] = merged.length > limit ? merged.slice(merged.length - limit) : merged;
+    const expired = expiredPoints(merged, limit);
+    history[id] = expired > 0 ? merged.slice(expired) : merged;
   }
   return {
     nodes,

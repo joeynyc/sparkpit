@@ -8,10 +8,19 @@
  *   FAKE_TOPOLOGY     ring (default), mesh or switch
  *   FAKE_INTERVAL_MS  telemetry period (default 1000)
  *   FAKE_STATE_DIR    optional; a file `drop-<host>` there takes that node offline,
+ *                     `stale-<host>` holds the `stale` JSON its samples carry,
+ *                     `lines-<host>` holds lines it sends instead of samples,
+ *                     `hold-<host>` delays its one-shot answers until the file is gone,
  *                     and every one-shot command is recorded in `commands.log`
+ *                     Also: `noise-<host>` makes something else print between its samples,
+ *                     `damage-<host>` sends an unfinished line before each sample,
+ *                     `flood-<host>` repeats a compressed sample as fast as the server reads it,
+ *                     and `nopython-<host>` leaves it without python3
  */
-import { appendFileSync, existsSync } from "node:fs";
+import { once } from "node:events";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { constants, deflateRawSync } from "node:zlib";
 import type {
   ContainerInfo,
   ListeningPort,
@@ -49,6 +58,14 @@ const index = Number(/\d+$/.exec(host)?.[0] ?? 0) - 1;
 const hostname = `spark-0${index + 1}`;
 
 const offline = () => !!stateDir && existsSync(join(stateDir, `drop-${host}`));
+const stateFile = (name: string): string | undefined => {
+  try {
+    return stateDir ? readFileSync(join(stateDir, `${name}-${host}`), "utf8") : undefined;
+  } catch {
+    return undefined; // no such file
+  }
+};
+const staleSources = (): NodeTelemetry["stale"] => JSON.parse(stateFile("stale") || "{}");
 
 // --- Deterministic noise ------------------------------------------------------
 
@@ -329,17 +346,45 @@ function telemetrySource(): () => NodeTelemetry {
       containers,
       topProcesses: top,
       ports: listening,
+      stale: staleSources(),
     };
   };
 }
 
+const flagged = (flag: string) => !!stateDir && existsSync(join(stateDir, `${flag}-${host}`));
+
 async function streamTelemetry(): Promise<void> {
   await Bun.stdin.text(); // the agent source a real node would run
+  if (flagged("nopython")) {
+    console.error("bash: line 1: python3: command not found");
+    process.exitCode = 127;
+    return;
+  }
   // The control plane closed the stream; the real agent exits the same way.
   process.stdout.on("error", () => process.exit(0));
   const sample = telemetrySource();
+  const deflate = command.endsWith(" deflate");
+  if (deflate) process.stdout.write("\n\0deflate\n");
+  /** As server/agent.py sends a line. Refers to `previous`, if given, and to nothing else. */
+  const frameOf = (line: string, previous?: string) => {
+    const dictionary = previous === undefined ? undefined : Buffer.from(previous);
+    const frame = deflateRawSync(line, { finishFlush: constants.Z_SYNC_FLUSH, dictionary });
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(frame.length);
+    return Buffer.concat([length, frame]);
+  };
+  const send = (line: string) => process.stdout.write(deflate ? frameOf(line) : line);
   while (!offline()) {
-    process.stdout.write(`${JSON.stringify(sample())}\n`);
+    if (flagged("noise")) process.stdout.write("noise\n");
+    if (flagged("damage")) send('{"hostname":\n');
+    const line = stateFile("lines") || `${JSON.stringify(sample())}\n`;
+    send(line);
+    if (deflate && flagged("flood")) {
+      // Each frame says only "the same again", so there are very many of them.
+      const again = frameOf(line, line);
+      const batch = Buffer.concat(Array(1000).fill(again));
+      while (true) if (!process.stdout.write(batch)) await once(process.stdout, "drain");
+    }
     await Bun.sleep(intervalMs);
   }
   console.error(`Connection to ${host} closed by remote host.`);
@@ -354,28 +399,23 @@ function unwrap(remote: string): string {
   return quoted === undefined ? remote : quoted.replaceAll(`'\\''`, "'");
 }
 
-/** Answers the server's probe: `echo '===n==='; ... ping -I <source> -c <count> ... <target>` per path. */
+/** Answers the server's probe: one `probe <path> <source> <target> &` per packet. */
 function pingSections(cmd: string): string | null {
-  const sections = [...cmd.matchAll(/===([\w-]+)===(.*?)(?====|$)/gs)].filter(([, , body]) => /\bping\b/.test(body));
-  if (!sections.length) return null;
-  return sections
-    .map(([, tag, body]) => {
-      const [source, target = source] = body.match(/\d+\.\d+\.\d+\.\d+/g) ?? ["0.0.0.0"];
-      const count = Math.max(1, Number(/-c (\d+)/.exec(body)?.[1] ?? 4));
+  const packets = [...cmd.matchAll(/\bprobe (\d+) ([\d.]+) ([\d.]+) &/g)];
+  if (!packets.length) return null;
+  return packets
+    .map(([, path, source, target]) => {
       // Fabric links are direct cables; the LAN path crosses a switch.
       const typical = target.startsWith("192.168.") ? 0.11 : 0.38;
-      const times = Array.from({ length: count }, () => typical * (0.85 + 0.4 * Math.random()));
-      const avg = times.reduce((sum, ms) => sum + ms, 0) / count;
-      const mdev = Math.sqrt(times.reduce((sum, ms) => sum + (ms - avg) ** 2, 0) / count);
-      const rtt = [Math.min(...times), avg, Math.max(...times), mdev].map((ms) => ms.toFixed(3)).join("/");
+      const ms = (typical * (0.85 + 0.4 * Math.random())).toFixed(3);
       return [
-        `===${tag}===`,
+        `===${path}===`,
         `PING ${target} (${target}) from ${source} : 56(84) bytes of data.`,
-        ...times.map((ms, i) => `64 bytes from ${target}: icmp_seq=${i + 1} ttl=64 time=${ms.toFixed(3)} ms`),
+        `64 bytes from ${target}: icmp_seq=1 ttl=64 time=${ms} ms`,
         "",
         `--- ${target} ping statistics ---`,
-        `${count} packets transmitted, ${count} received, 0% packet loss, time ${(count - 1) * 200 + 2}ms`,
-        `rtt min/avg/max/mdev = ${rtt} ms`,
+        "1 packets transmitted, 1 received, 0% packet loss, time 0ms",
+        `rtt min/avg/max/mdev = ${ms}/${ms}/${ms}/0.000 ms`,
       ].join("\n");
     })
     .join("\n");
@@ -454,7 +494,7 @@ const HOME_USAGE: [share: number, path: string][] = [
   [0.012, "/snap"],
 ];
 
-/** Answers each `;`-separated statement of the storage analysis: its echoed headers, `du` and `docker system df`. */
+/** Answers each line of the storage analysis (server/storage-scan.ts): its echoed headers, `du` and docker's table. */
 function storageReport(cmd: string): string {
   const { total, avail } = diskGib();
   const home = 0.86 * (total - avail);
@@ -471,12 +511,12 @@ function storageReport(cmd: string): string {
     ["Build Cache", "61", "0", "9.71GB", "9.71GB"],
   ];
   return cmd
-    .split(/;\s*/)
+    .split("\n")
     .flatMap((statement) => {
       const echoed = /^echo '(.*)'$/.exec(statement)?.[1];
       if (echoed !== undefined) return [echoed];
-      if (statement.includes("du -h")) return HOME_USAGE.map(([share, dir]) => `${human(home * share)}\t/home/user${dir}`);
-      if (statement.includes("docker system df")) {
+      if (/^du -h/.test(statement)) return HOME_USAGE.map(([share, dir]) => `${human(home * share)}\t/home/user${dir}`);
+      if (statement === "cat <&3") {
         return table.map(([type, ...cells]) => (type.padEnd(16) + cells.map((cell) => cell.padEnd(10)).join("")).trimEnd());
       }
       return [];
@@ -537,10 +577,12 @@ if (!TOPOLOGIES.includes(topology)) {
 } else if (index < 0 || index >= size) {
   console.error(`ssh: Could not resolve hostname ${host}: Name or service not known`);
   process.exitCode = 255;
+} else if (args.includes("-O")) {
+  process.exitCode = 0; // a request to the shared connection, and the demo has none
 } else if (offline()) {
   console.error(`ssh: connect to host ${host} port 22: Connection timed out`);
-  process.exitCode = 1;
-} else if (command === "python3 -u -") {
+  process.exitCode = 255;
+} else if (command === "python3 -u -" || command === "python3 -u - deflate") {
   await streamTelemetry();
 } else if (!command) {
   await shell();
@@ -548,6 +590,9 @@ if (!TOPOLOGIES.includes(topology)) {
   if (stateDir) appendFileSync(join(stateDir, "commands.log"), `${JSON.stringify({ host, command })}\n`);
   const cmd = unwrap(command);
   const { text, exitCode } = answer(cmd);
+  // A disk scan reports each directory on stderr as it finds it, long before the sorted answer.
+  if (cmd.includes("du -h")) process.stderr.write(text.match(/^\S+\t.*\n/gm)?.reverse().join("") ?? "");
+  while (stateDir && existsSync(join(stateDir, `hold-${host}`))) await Bun.sleep(20);
   // A failing command writes to stderr; the caller's `2>&1` decides where that lands.
   (exitCode === 0 || cmd.includes("2>&1") ? process.stdout : process.stderr).write(`${text}\n`);
   process.exitCode = exitCode;

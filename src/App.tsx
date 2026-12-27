@@ -1,6 +1,7 @@
 import { Activity, Box, Laptop, LayoutDashboard, type LucideIcon, Terminal } from "lucide-react";
-import { lazy, type ReactNode, Suspense, useState } from "react";
+import { lazy, type ReactNode, Suspense, useEffect, useState } from "react";
 import { fabricLinks } from "../shared/fabric-links";
+import { hasReading } from "../shared/fleet-state";
 import type { FleetStatePayload, HistoryPoint, NodeId } from "../shared/types";
 import { AlertStrip } from "./components/AlertStrip";
 import { FabricBridge } from "./components/FabricBridge";
@@ -9,13 +10,18 @@ import { StorageInspector, useStorageScan } from "./components/StorageInspector"
 import { SummaryRibbon } from "./components/SummaryRibbon";
 import { TelemetryChart } from "./components/TelemetryChart";
 import { WorkloadsView } from "./components/WorkloadsView";
-import { type LinkStatus, useFleet } from "./useFleet";
+import { ContainerActions } from "./container-actions";
+import type { LinkStatus } from "./fleet-link";
+import { useFleet } from "./useFleet";
 import { formatBytes } from "./utils/format";
 
 // xterm.js is most of the bundle; fetch it only when the terminal tab opens.
 const OpsTerminalView = lazy(() => import("./components/OpsTerminalView"));
 
 type TabId = "overview" | "workloads" | "telemetry" | "ops";
+
+/** The usual longest pause between the two clicks of a double click. */
+const DOUBLE_CLICK_MS = 500;
 
 const TABS: { id: TabId; label: string; icon: LucideIcon }[] = [
   { id: "overview", label: "Fleet Deck", icon: LayoutDashboard },
@@ -32,15 +38,15 @@ interface ChartSpec {
   unit: string;
   /** Lower bound for the top of the axis; the chart grows past it if the data does. */
   max?: number;
-  value: (point: HistoryPoint) => number;
+  value: (point: HistoryPoint) => number | null;
 }
 
 function chartSpecs(memoryTotalGiB: number): ChartSpec[] {
   return [
-    { title: "GPU UTILIZATION (%)", unit: "%", max: 100, value: (p) => p.gpuUtil },
-    { title: "GPU POWER DRAW (W)", unit: "W", max: 70, value: (p) => p.gpuPowerW },
+    { title: "GPU UTILIZATION (%)", unit: "%", max: 100, value: (p) => (p.gpuMissing ? null : p.gpuUtil) },
+    { title: "GPU POWER DRAW (W)", unit: "W", max: 70, value: (p) => (p.gpuMissing ? null : p.gpuPowerW) },
     { title: "FABRIC RX + TX PER NODE (MiB/s)", unit: " MiB/s", value: (p) => p.fabricBps / MIB },
-    { title: "GPU DIE TEMPERATURE (°C)", unit: "°C", max: 95, value: (p) => p.gpuTempC },
+    { title: "GPU DIE TEMPERATURE (°C)", unit: "°C", max: 95, value: (p) => (p.gpuMissing ? null : p.gpuTempC) },
     { title: "CPU UTILIZATION (%)", unit: "%", max: 100, value: (p) => p.cpuUtil },
     { title: "MEMORY IN USE (GiB)", unit: " GiB", max: memoryTotalGiB, value: (p) => p.memUsedGb },
   ];
@@ -63,7 +69,7 @@ export function App() {
     return (
       <Splash title="SPARKPIT // LOCKED">
         This browser is not authorized. Open the access link printed in the terminal where the
-        SparkPit server is running, then reload.
+        SparkPit server is running. This page then unlocks by itself.
       </Splash>
     );
   }
@@ -83,7 +89,25 @@ export function App() {
 function FleetDeck({ fleet, status }: { fleet: FleetStatePayload; status: LinkStatus }) {
   const [tab, setTab] = useState<TabId>("overview");
   const [terminalNodeId, setTerminalNodeId] = useState<NodeId>();
+  // Set once the terminals have loaded. From then on they stay mounted: unmounting would end every shell.
+  const [opsView, setOpsView] = useState<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!opsView) return;
+    if (tab !== "ops") {
+      // Not every browser drops focus from hidden elements, and keys must never reach a shell out of sight.
+      const focused = document.activeElement;
+      if (focused instanceof HTMLElement && opsView.contains(focused)) focused.blur();
+      return;
+    }
+    // The second click of a double click on an SSH button would land in whichever shell is now under the pointer.
+    opsView.style.pointerEvents = "none";
+    const timer = setTimeout(() => {
+      opsView.style.pointerEvents = "";
+    }, DOUBLE_CLICK_MS);
+    return () => clearTimeout(timer);
+  }, [tab, opsView]);
   const storage = useStorageScan();
+  const [containerActions] = useState(() => new ContainerActions());
 
   const nodes = Object.values(fleet.nodes);
   const online = nodes.filter((node) => node.connected);
@@ -93,6 +117,7 @@ function FleetDeck({ fleet, status }: { fleet: FleetStatePayload; status: LinkSt
     (total, node) => total + node.containers.filter((c) => c.state === "running").length,
     0
   );
+  const dockerNodes = online.filter((node) => hasReading(node, "containers")).length;
   const links = fabricLinks(nodes);
 
   return (
@@ -119,7 +144,7 @@ function FleetDeck({ fleet, status }: { fleet: FleetStatePayload; status: LinkSt
               }}
             >
               <Icon size={13} /> {label}
-              {id === "workloads" && <span className="nav-badge">{hasData ? runningContainers : "—"}</span>}
+              {id === "workloads" && <span className="nav-badge">{dockerNodes === 0 ? "—" : `${runningContainers}${dockerNodes < online.length ? "+" : ""}`}</span>}
             </button>
           ))}
         </nav>
@@ -173,7 +198,7 @@ function FleetDeck({ fleet, status }: { fleet: FleetStatePayload; status: LinkSt
           </>
         )}
 
-        {tab === "workloads" && <WorkloadsView nodes={fleet.nodes} />}
+        {tab === "workloads" && <WorkloadsView nodes={fleet.nodes} actions={containerActions} />}
 
         {tab === "telemetry" && (
           <div className="fleet-grid">
@@ -203,9 +228,11 @@ function FleetDeck({ fleet, status }: { fleet: FleetStatePayload; status: LinkSt
           </div>
         )}
 
-        {tab === "ops" && (
+        {(tab === "ops" || opsView) && (
           <Suspense fallback={<div className="panel panel-body mono">Loading terminals...</div>}>
-            <OpsTerminalView nodes={fleet.nodes} initialNodeId={terminalNodeId} />
+            <div ref={setOpsView} hidden={tab !== "ops"}>
+              <OpsTerminalView nodes={fleet.nodes} visible={tab === "ops"} requestedNodeId={terminalNodeId} />
+            </div>
           </Suspense>
         )}
       </main>

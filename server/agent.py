@@ -2,7 +2,11 @@
 
 Streamed to each node over SSH and run by the system python3 (stdlib only, no
 install step). Prints one JSON object per second on stdout, matching the
-NodeTelemetry type in shared/types.ts, and exits when stdout closes.
+NodeTelemetry type in shared/types.ts, and exits when stdout closes. When a
+container starts, stops or is removed, a line with only `containers` follows at once.
+
+Commands run on background threads (see Source), so one that is slow or hung
+delays a sample by GRACE_SEC at most (the first by FIRST_GRACE_SEC).
 """
 
 import glob
@@ -10,14 +14,27 @@ import ipaddress
 import json
 import os
 import re
+import select
 import socket
 import subprocess
 import sys
+import threading
 import time
 
+try:
+    import zlib
+except ImportError:
+    zlib = None  # a Python built without it sends plain lines
+
 INTERVAL_SEC = 1.0
+GRACE_SEC = 0.25  # longest a sample waits for the commands it started
+FIRST_GRACE_SEC = 1.0  # the same for the first sample, which has no earlier values to fall back on
+CMD_TIMEOUT_SEC = 2.5
 SLOW_EVERY = 4  # ticks between docker / ss / ps refreshes
+EVENT_GAP_SEC = 0.25  # least time from one event-driven container list to the next
 TOPOLOGY_EVERY = 15  # ticks between interface re-detection
+SMI_LOOP_MS = 500  # how often an nvidia-smi left running prints a new reading
+SMI_RESTART_SEC = 30  # shortest time between two starts of one
 TOP_PROCESSES = 8
 MIB = 1024 * 1024
 
@@ -44,14 +61,96 @@ def to_float(text):
         return 0.0
 
 
-def run_cmd(cmd, timeout=2.5):
+running = set()  # commands in flight, killed when the agent exits
+stopping = threading.Event()
+
+
+def run_cmd(cmd):
+    """Output of a command, or "" if it cannot be run. Raises if it times out."""
     try:
-        result = subprocess.run(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=timeout
-        )
-        return result.stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return ""
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    except OSError:
+        return ""  # usually not installed
+    # Leaving this block waits for the child, however long the kernel takes to end it.
+    with proc:
+        running.add(proc)
+        try:
+            # Checked after the add: either this sees the flag or stop() sees the command.
+            if stopping.is_set():
+                raise subprocess.SubprocessError("the agent is exiting")
+            return proc.communicate(timeout=CMD_TIMEOUT_SEC)[0].strip()
+        finally:
+            proc.kill()  # does nothing once the command has ended
+            running.discard(proc)
+
+
+def stop():
+    """Ends every command, including one a background thread is only just starting."""
+    stopping.set()
+    for proc in list(running):
+        proc.kill()
+    deadline = time.monotonic() + GRACE_SEC
+    for thread in threading.enumerate():
+        if thread.daemon:
+            thread.join(max(0.0, deadline - time.monotonic()))
+
+
+class Source:
+    """A value read on a background thread; keeps the last good one while reads fail or hang."""
+
+    def __init__(self, read, initial, every, on_end=lambda: None):
+        self.read = read
+        self.on_end = on_end  # called on the read's thread, after success and failure
+        # The value and when the read behind it started, or None before the first one. Replaced
+        # as a pair, so a value is never seen with another value's age.
+        self.result = (initial, None)
+        self.every = every  # ticks between reads
+        # Beyond the age any run of successful reads can reach (one is two commands at most), so
+        # a slow source is never reported on and off, only one whose reads fail.
+        self.max_age = 2 * every * INTERVAL_SEC + 4 * CMD_TIMEOUT_SEC
+        self.reading = False
+        self.thread = None
+
+    def refresh(self, tick):
+        """Starts a read if one is due and the previous one has ended. Returns whether it did."""
+        return tick % self.every == 0 and self.start()
+
+    def start(self):
+        """Starts a read unless one is running. Returns whether it did."""
+        if self.reading:
+            return False
+        thread = threading.Thread(target=self._run, daemon=True)
+        self.reading = True
+        try:
+            thread.start()
+        except RuntimeError:
+            self.reading = False
+            return False  # the node is out of threads; try again when next due
+        self.thread = thread
+        return True
+
+    def _run(self):
+        started = time.monotonic()
+        try:
+            self.result = (self.read(), started)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        finally:
+            self.reading = False
+            self.on_end()
+
+
+def latest(sources):
+    """Returns ({name: value}, {name: age in seconds, or None if never read} of those not current)."""
+    now = time.monotonic()
+    values, stale = {}, {}
+    for name, source in sources.items():
+        values[name], read_at = source.result
+        if read_at is None:
+            stale[name] = None
+        elif now - read_at > source.max_age:
+            stale[name] = round(now - read_at)
+    return values, stale
 
 
 # --- CPU -------------------------------------------------------------------
@@ -115,62 +214,197 @@ def read_memory():
 # --- GPU -------------------------------------------------------------------
 
 
+NO_GPU = {
+    "name": "GPU",
+    "driver": "",
+    "utilPct": 0.0,
+    "tempC": 0.0,
+    "tLimitMarginC": None,  # filled in from read_t_limit
+    "powerW": 0.0,
+    "clockGrMhz": 0.0,
+    "pstate": "",
+    "processes": [],
+}
+
+
+class SmiLoop:
+    """An nvidia-smi query left running, because starting nvidia-smi is nearly all of its cost.
+
+    Its output counts only when all of it can be read. Anything else ends it, and the value comes
+    from a single run, as it does at first: a fault that only the running one still has is not shown.
+    """
+
+    def __init__(self, cmd, separator, parse, single):
+        self.cmd = [*cmd, "-lms", str(SMI_LOOP_MS)]
+        self.separator = separator  # what the loop prints between two readings
+        self.parse = parse  # raises ValueError for a reading that is not complete
+        self.single = single  # the same value from one run
+        self.proc = None
+        self.restart_at = 0.0
+
+    def read(self):
+        value = self._newest() if self.proc else None
+        if value is None:
+            value = self.single()
+            if not self.proc and time.monotonic() >= self.restart_at:
+                self._start()
+        return value
+
+    def _start(self):
+        self.printed_at = time.monotonic()
+        self.restart_at = self.printed_at + SMI_RESTART_SEC
+        try:
+            self.proc = subprocess.Popen(self.cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError:
+            return  # single runs carry on
+        running.add(self.proc)
+        if stopping.is_set():  # after the add, as in run_cmd
+            self.proc.kill()
+        os.set_blocking(self.proc.stdout.fileno(), False)
+        self.partial = b""
+
+    def _stop(self):
+        with self.proc:  # waits for the child, as in run_cmd
+            self.proc.kill()
+        running.discard(self.proc)
+        self.proc = None
+
+    def _newest(self):
+        """The last whole reading printed since the previous call, or None."""
+        now = time.monotonic()
+        # Also true if nobody read for that long: the pipe may be full, and its contents old.
+        late = now - self.printed_at > CMD_TIMEOUT_SEC
+        if late or self.proc.poll() is not None:
+            self._stop()
+            return None
+        *readings, self.partial = (self.partial + (self.proc.stdout.read() or b"")).split(self.separator)
+        if not readings:
+            return None
+        self.printed_at = now
+        try:
+            return self.parse(readings[-1].decode(errors="replace"))
+        except ValueError:
+            self._stop()
+            return None
+
+
+GPU_QUERY = [
+    "nvidia-smi",
+    "--id=0",
+    "--query-gpu=name,driver_version,utilization.gpu,temperature.gpu,power.draw,clocks.gr,pstate",
+    "--format=csv,noheader,nounits",
+]
+UNSUPPORTED = ("[N/A]", "[Not Supported]")  # the GPU does not have this value; other text is an error
+
+
+def parse_gpu(line, unsupported=()):
+    parts = [p.strip() for p in line.split(",")]
+    if len(parts) < 7 or any(p.startswith("[") and p not in unsupported for p in parts):
+        raise ValueError(line)  # an error message, such as a driver version mismatch
+    util, temp, power, clock = (0.0 if p in unsupported else float(p) for p in parts[2:6])
+    return {
+        "name": parts[0],
+        "driver": parts[1],
+        "utilPct": util,
+        "tempC": temp,
+        "powerW": power,
+        "clockGrMhz": clock,
+        "pstate": parts[6],
+    }
+
+
+def single_gpu():
+    out = run_cmd(GPU_QUERY)
+    return parse_gpu(out.splitlines()[0], UNSUPPORTED) if out else {}
+
+
+def parse_apps(out):
+    """[(pid, name, MiB)] from --query-compute-apps, where a name can only have commas shown as "?"."""
+    rows, row = [], ""
+    for line in out.split("\n"):
+        if not row and (not line.strip() or line.strip() in UNSUPPORTED):
+            continue
+        if bool(row) == bool(re.match(r"\d+, ", line)):
+            raise ValueError(out)  # not a process, or the one before it is incomplete
+        row = f"{row}\n{line}" if row else line  # a name can contain line breaks
+        pid, name, *memory = row.split(", ")
+        if memory:
+            if len(memory) > 1 or not (memory[0].isdigit() or memory[0] in UNSUPPORTED):
+                raise ValueError(out)
+            rows.append((int(pid), name.strip(), int(to_float(memory[0]))))
+            row = ""
+    if row:
+        raise ValueError(out)
+    return rows
+
+
+PROCESS_LINES = ["GPU instance ID", "Compute instance ID", "Process ID", "Type", "Name", "Used GPU Memory"]
+
+
+def parse_processes(out):
+    """The same from -q -d PIDS, which lists every GPU and says "None" when one has no processes."""
+    attached = re.search(r"^Attached GPUs +: (\d+)$", out, re.M)
+    sections = re.split(r"^ +Processes(?= +:|$)", out, flags=re.M)[1:]
+    if not attached or int(attached.group(1)) != len(sections):
+        raise ValueError(out)
+    rows = []
+    for section in sections:
+        first, *lines = section.split("\n")
+        # Between two sections there is only the heading of the next GPU.
+        lines = [line for line in lines if line.strip() and not re.fullmatch(r"GPU [0-9A-Fa-f:.]+", line)]
+        if first.strip() == ": None" and not lines:
+            continue
+        labels = [line.partition(" : ")[0].strip() for line in lines]
+        values = [line.partition(" : ")[2].strip() for line in lines]
+        size = len(PROCESS_LINES)
+        if first.strip() or not lines or labels != PROCESS_LINES * (len(lines) // size):
+            raise ValueError(out)
+        for i in range(0, len(lines), size):
+            pid, kind, name, memory = values[i + 2 : i + size]
+            if not re.fullmatch(r"[CGM](\+[CGM])*", kind) or not re.fullmatch(r"\d+ MiB", memory):
+                raise ValueError(out)
+            if kind != "G":  # C is compute, M compute through MPS, G graphics
+                rows.append((int(pid), name, int(memory[:-4])))
+    return rows
+
+
+gpu_loop = SmiLoop(GPU_QUERY, b"\n", parse_gpu, single_gpu)
+# The loop of --query-compute-apps prints nothing at all while there are no processes.
+process_loop = SmiLoop(
+    ["nvidia-smi", "-q", "-d", "PIDS"],
+    b"\n\n\n",
+    parse_processes,
+    lambda: parse_apps(
+        run_cmd(
+            [
+                "nvidia-smi",
+                "--query-compute-apps=pid,process_name,used_gpu_memory",
+                "--format=csv,noheader,nounits",
+            ]
+        )
+    ),
+)
+
+
 def read_t_limit():
     out = run_cmd(["nvidia-smi", "-q", "-d", "TEMPERATURE"])
     match = re.search(r"GPU T\.Limit Temp\s*:\s*(\d+)", out)
     return int(match.group(1)) if match else None
 
 
-def read_gpu(t_limit):
+def read_gpu():
     """Returns (gpu, bytes allocated by compute processes). Reports the first GPU."""
-    gpu = {
-        "name": "GPU",
-        "driver": "",
-        "utilPct": 0.0,
-        "tempC": 0.0,
-        "tLimitMarginC": t_limit,
-        "powerW": 0.0,
-        "clockGrMhz": 0.0,
-        "pstate": "",
-        "processes": [],
-    }
-    out = run_cmd(
-        [
-            "nvidia-smi",
-            "--query-gpu=name,driver_version,utilization.gpu,temperature.gpu,power.draw,clocks.gr,pstate",
-            "--format=csv,noheader,nounits",
-        ]
-    )
-    parts = [p.strip() for p in out.splitlines()[0].split(",")] if out else []
-    if len(parts) >= 7:
-        gpu["name"], gpu["driver"] = parts[0], parts[1]
-        gpu["utilPct"] = to_float(parts[2])
-        gpu["tempC"] = to_float(parts[3])
-        gpu["powerW"] = to_float(parts[4])
-        gpu["clockGrMhz"] = to_float(parts[5])
-        gpu["pstate"] = parts[6]
-
+    gpu = {**NO_GPU, **gpu_loop.read(), "processes": []}
     allocated = 0
-    out = run_cmd(
-        [
-            "nvidia-smi",
-            "--query-compute-apps=pid,process_name,used_gpu_memory",
-            "--format=csv,noheader,nounits",
-        ]
-    )
-    for line in out.splitlines():
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) < 3 or not parts[0].isdigit():
-            continue
-        pid, memory_mib = int(parts[0]), int(to_float(parts[2]))
+    for pid, name, memory_mib in process_loop.read():
         allocated += memory_mib * MIB
         cmdline = read_file(f"/proc/{pid}/cmdline").replace("\x00", " ").strip()
         gpu["processes"].append(
             {
                 "pid": pid,
-                "name": parts[1],
+                "name": name,
                 "memoryMiB": memory_mib,
-                "cmdline": (cmdline or parts[1])[:220],
+                "cmdline": (cmdline or name)[:220],
             }
         )
     return gpu, allocated
@@ -180,6 +414,7 @@ def read_gpu(t_limit):
 
 
 def read_hwmon(gpu_temp):
+    """Returns (thermals, fans). The GPU is left out when its temperature is None."""
     fans, soc, nic, nvme, wifi = [], [], [], [], []
     for path in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
         name = read_file(f"{path}/name")
@@ -199,7 +434,7 @@ def read_hwmon(gpu_temp):
         elif "phy" in name:
             wifi.append(temp)
 
-    sensors = [("GPU Die", gpu_temp)]
+    sensors = [("GPU Die", gpu_temp)] if gpu_temp is not None else []
     if soc:
         sensors += [("SoC Peak", max(soc)), ("SoC Avg", sum(soc) / len(soc))]
     if nic:
@@ -392,6 +627,42 @@ def read_containers():
     return rows
 
 
+def subscribe_containers():
+    """A socket that Docker writes to when a container starts, stops or is removed, or None.
+
+    Without one (no Docker, no permission, a remote DOCKER_HOST) the list is still read every
+    SLOW_EVERY ticks. Not a `docker events` child: that costs memory and could outlive the agent.
+    """
+    scheme, _, path = (os.environ.get("DOCKER_HOST") or "unix:///var/run/docker.sock").partition("://")
+    if scheme != "unix":
+        return None
+    events = socket.socket(socket.AF_UNIX)
+    events.setblocking(False)
+    try:
+        events.connect(path)
+        # HTTP/1.0, so events are not chunked and a refusal ends the connection. The filter is
+        # {"event":["start","die","destroy","remove"]}, because health checks cause other events
+        # all day. "remove" is Podman's "destroy".
+        events.sendall(
+            b"GET /events?filters=%7B%22event%22%3A%5B%22start%22%2C%22die%22%2C%22destroy%22%2C%22remove%22%5D%7D"
+            b" HTTP/1.0\r\n"
+            b"Host: docker\r\n\r\n"
+        )
+    except OSError:
+        events.close()
+        return None
+    return events
+
+
+def still_subscribed(events):
+    """Discards what Docker sent. False if it refused the subscription or ended it."""
+    try:
+        data = events.recv(65536)
+    except OSError:
+        return False
+    return data != b"" and (b" 200 " in data[:16] or not data.startswith(b"HTTP/"))
+
+
 def read_top_processes():
     out = run_cmd(["ps", "-eo", "pid,pcpu,rss,comm,args", "--sort=-rss", "--no-headers"])
     rows = []
@@ -430,36 +701,67 @@ def read_listening_ports():
 # --- Main loop -------------------------------------------------------------
 
 
+# The server asks for "deflate": one raw deflate stream of the lines. Run by hand, the agent prints them plain.
+deflate = zlib.compressobj(wbits=-15) if zlib and "deflate" in sys.argv[1:] else None
+
+
+def send(message):
+    data = (json.dumps(message, separators=(",", ":")) + "\n").encode()
+    if deflate:
+        # Each line is matched against earlier ones. The sync flush lets the server read this one now.
+        data = deflate.compress(data) + deflate.flush(zlib.Z_SYNC_FLUSH)
+        data = len(data).to_bytes(4, "big") + data
+    sys.stdout.buffer.write(data)
+    sys.stdout.flush()
+
+
 def main():
+    if deflate:
+        # Tells the server where compression starts (agent-stream.ts); ends any unfinished banner line.
+        sys.stdout.buffer.write(b"\n\0deflate\n")
     hostname = socket.gethostname()
     root_device, root_stat_name = detect_root_disk()
     prev_cpu = {}
     prev_net = {}
     prev_sectors = None
     prev_ts = None
-    roles, addrs = [], {}
-    t_limit = None
-    containers, ports, top = [], [], []
+    list_ended, wake = os.pipe()  # ends the wait for the next sample when a container list is in
+    sources = {
+        "gpu": Source(read_gpu, (NO_GPU, 0), 1),
+        "tLimit": Source(read_t_limit, None, TOPOLOGY_EVERY),
+        "interfaces": Source(classify_interfaces, ([], {}), TOPOLOGY_EVERY),
+        "containers": Source(read_containers, [], SLOW_EVERY, lambda: os.write(wake, b".")),
+        "ports": Source(read_listening_ports, [], SLOW_EVERY),
+        "topProcesses": Source(read_top_processes, [], SLOW_EVERY),
+    }
+    containers = sources["containers"]
+    events = None
+    changed = False  # a container changed since the last list was started
+    next_list = 0.0
     tick = 0
 
     while True:
-        now = time.time()
+        tick_start = time.monotonic()
+        deadline = tick_start + (GRACE_SEC if tick else FIRST_GRACE_SEC)
+        if events is None and tick % SLOW_EVERY == 0:
+            events = subscribe_containers()
+        started = [source for source in sources.values() if source.refresh(tick)]
+        for source in started:
+            source.thread.join(max(0.0, deadline - time.monotonic()))
+        sent = containers.result
+        values, stale = latest(sources)
+
+        now = time.monotonic()
         elapsed = now - prev_ts if prev_ts else 0.0
         prev_ts = now
 
-        if tick % TOPOLOGY_EVERY == 0:
-            roles, addrs = classify_interfaces()
-            t_limit = read_t_limit()
-        if tick % SLOW_EVERY == 0:
-            containers = read_containers()
-            ports = read_listening_ports()
-            top = read_top_processes()
-
         cpu_times = read_cpu_times()
-        gpu, gpu_allocated = read_gpu(t_limit)
+        gpu, gpu_allocated = values["gpu"]
+        gpu_unread = "gpu" in stale and stale["gpu"] is None
+        roles, addrs = values["interfaces"]
         memory = read_memory()
         memory["gpuAllocatedBytes"] = gpu_allocated
-        thermals, fans = read_hwmon(gpu["tempC"])
+        thermals, fans = read_hwmon(None if gpu_unread else gpu["tempC"])
         disk, prev_sectors = read_disk(root_device, root_stat_name, prev_sectors, elapsed)
         load = (read_file("/proc/loadavg", "0 0 0").split() + ["0", "0", "0"])[:3]
 
@@ -469,21 +771,40 @@ def main():
             "loadAvg": [to_float(x) for x in load],
             "cpu": cpu_usage(prev_cpu, cpu_times),
             "memory": memory,
-            "gpu": gpu,
+            "gpu": {**gpu, "tLimitMarginC": values["tLimit"]},
             "thermals": thermals,
             "fansRpm": fans,
             "disk": disk,
             "interfaces": read_interfaces(roles, addrs, prev_net, elapsed),
-            "containers": containers,
-            "topProcesses": top,
-            "ports": ports,
+            "containers": values["containers"],
+            "topProcesses": values["topProcesses"],
+            "ports": values["ports"],
         }
+        if stale:
+            payload["stale"] = stale
         prev_cpu = cpu_times
 
-        sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
-        sys.stdout.flush()
+        send(payload)
         tick += 1
-        time.sleep(max(0.1, INTERVAL_SEC - (time.time() - now)))
+        next_tick = max(time.monotonic() + 0.1, tick_start + INTERVAL_SEC)
+        while (now := time.monotonic()) < next_tick:
+            if containers.result is not sent:
+                sent = containers.result
+                send({"containers": sent[0]})
+            if changed and now >= next_list and containers.start():
+                changed = False
+                next_list = now + EVENT_GAP_SEC
+            # Once a list is needed, further events add nothing: they stay in the socket until it starts.
+            watched = [list_ended] if changed or events is None else [list_ended, events]
+            wake_at = min(next_tick, next_list) if changed and now < next_list else next_tick
+            ready = select.select(watched, [], [], wake_at - now)[0]
+            if list_ended in ready:
+                os.read(list_ended, 64)
+            if events in ready:
+                changed = still_subscribed(events)
+                if not changed:
+                    events.close()
+                    events = None
 
 
 if __name__ == "__main__":
@@ -492,3 +813,5 @@ if __name__ == "__main__":
     except (BrokenPipeError, KeyboardInterrupt):
         # The control plane disconnected; nothing left to report to.
         pass
+    finally:
+        stop()

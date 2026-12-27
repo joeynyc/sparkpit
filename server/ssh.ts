@@ -21,6 +21,8 @@ const SSH_OPTIONS = [
   "ControlPersist=60",
 ];
 
+const RETIRE_TIMEOUT_MS = 1000;
+
 const SAFE_SSH_HOST = /^[A-Za-z0-9_][A-Za-z0-9._@-]*$/;
 
 /** Rejects values ssh would parse as an option (e.g. `-oProxyCommand=...`). */
@@ -35,6 +37,22 @@ export function sshCommandArgs(host: string, remoteCommand: string): string[] {
   return ["ssh", ...SSH_OPTIONS, "--", assertSafeSshHost(host), remoteCommand];
 }
 
+/**
+ * Makes the next command open a new shared connection to `host`. Commands already running on the
+ * old one keep it until they end.
+ */
+export async function retireSharedConnection(host: string): Promise<void> {
+  // All options, not only ControlPath: with `ControlMaster yes` in the user's ssh config this would log in instead.
+  const proc = Bun.spawn(["ssh", ...SSH_OPTIONS, "-O", "stop", "--", assertSafeSshHost(host)], {
+    stdin: "ignore",
+    stdout: "ignore",
+    stderr: "ignore", // it complains when there is no shared connection
+    timeout: RETIRE_TIMEOUT_MS,
+    killSignal: "SIGKILL",
+  });
+  await proc.exited;
+}
+
 export function sshTerminalArgs(host: string): string[] {
   return ["ssh", "-tt", "-o", "ServerAliveInterval=10", "--", assertSafeSshHost(host)];
 }
@@ -46,14 +64,18 @@ interface CappedText {
 
 /**
  * Drains a stream but keeps at most `maxBytes`. `onOverflow` fires once when
- * the cap is hit so the caller can stop the producer.
+ * the cap is hit so the caller can stop the producer. `giveUp` ends the read
+ * early with what has arrived. `onChunk` gets each chunk that is kept whole.
  */
 export async function readCapped(
   stream: ReadableStream<Uint8Array>,
   maxBytes: number,
-  onOverflow?: () => void
+  onOverflow?: () => void,
+  giveUp?: AbortSignal,
+  onChunk?: (chunk: Uint8Array) => void
 ): Promise<CappedText> {
   const reader = stream.getReader();
+  giveUp?.addEventListener("abort", () => void reader.cancel());
   const chunks: Uint8Array[] = [];
   let size = 0;
   let truncated = false;
@@ -70,6 +92,7 @@ export async function readCapped(
     } else {
       chunks.push(value);
       size += value.byteLength;
+      onChunk?.(value);
     }
   }
   return { text: new TextDecoder().decode(Buffer.concat(chunks)), truncated };
@@ -83,12 +106,19 @@ interface SshRunResult {
   /** Output exceeded MAX_EXEC_OUTPUT_BYTES and the command was stopped. */
   truncated: boolean;
   timedOut: boolean;
+  /** No exit status came back from the node. */
+  outcome?: "unknown";
 }
+
+/** Called as a command's output arrives, with all of it so far. */
+export type OnOutput = (stdout: string, stderr: string) => void;
 
 const REMOTE_KILL_GRACE_SEC = 2;
 const LOCAL_BACKSTOP_MS = 5000;
 // Exit statuses of coreutils `timeout`: 124 after SIGTERM, 137 when it had to SIGKILL.
 const TIMEOUT_EXIT_CODES = [124, 137];
+// What ssh itself exits with when it cannot connect or loses the connection, even in the middle of a command.
+const SSH_ERROR_EXIT_CODE = 255;
 
 /** Quotes text as a single POSIX shell word. */
 export function shellQuote(text: string): string {
@@ -108,7 +138,8 @@ export function withRemoteDeadline(command: string, timeoutMs: number): string {
 export async function runSsh(
   host: string,
   remoteCommand: string,
-  timeoutMs: number
+  timeoutMs: number,
+  onOutput?: OnOutput
 ): Promise<SshRunResult> {
   const started = Date.now();
   const proc = Bun.spawn(sshCommandArgs(host, withRemoteDeadline(remoteCommand, timeoutMs)), {
@@ -119,18 +150,29 @@ export async function runSsh(
   // SIGKILL, because a multiplexed ssh client answers SIGTERM by waiting for the remote side.
   const stop = () => proc.kill("SIGKILL");
   // Only reached if the connection hangs; normally the node enforces the deadline.
-  let backstopFired = false;
-  const backstop = setTimeout(() => {
-    backstopFired = true;
+  const backstop = new AbortController();
+  const timer = setTimeout(() => {
     stop();
+    // A multiplexed client lends its output pipes to the shared connection, which can keep them open after its death.
+    backstop.abort();
   }, timeoutMs + LOCAL_BACKSTOP_MS);
 
+  const soFar = { stdout: "", stderr: "" };
+  const follow = (name: keyof typeof soFar) => {
+    if (!onOutput) return undefined;
+    const decoder = new TextDecoder();
+    return (chunk: Uint8Array) => {
+      soFar[name] += decoder.decode(chunk, { stream: true });
+      onOutput(soFar.stdout, soFar.stderr);
+    };
+  };
+
   const [out, err, exitCode] = await Promise.all([
-    readCapped(proc.stdout, MAX_EXEC_OUTPUT_BYTES, stop),
-    readCapped(proc.stderr, MAX_EXEC_OUTPUT_BYTES, stop),
+    readCapped(proc.stdout, MAX_EXEC_OUTPUT_BYTES, stop, backstop.signal, follow("stdout")),
+    readCapped(proc.stderr, MAX_EXEC_OUTPUT_BYTES, stop, backstop.signal, follow("stderr")),
     proc.exited,
   ]);
-  clearTimeout(backstop);
+  clearTimeout(timer);
 
   const durationMs = Date.now() - started;
   return {
@@ -139,6 +181,8 @@ export async function runSsh(
     stderr: err.text,
     durationMs,
     truncated: out.truncated || err.truncated,
-    timedOut: backstopFired || (TIMEOUT_EXIT_CODES.includes(exitCode) && durationMs >= timeoutMs),
+    timedOut: (backstop.signal.aborted && proc.signalCode !== null) || (TIMEOUT_EXIT_CODES.includes(exitCode) && durationMs >= timeoutMs),
+    // `stop` kills only the client, so its exit status says nothing about the command either.
+    ...(proc.signalCode || exitCode === SSH_ERROR_EXIT_CODE ? { outcome: "unknown" } : {}),
   };
 }

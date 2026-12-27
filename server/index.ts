@@ -1,9 +1,19 @@
 import fs from "node:fs";
+import { isatty } from "node:tty";
 import path from "node:path";
-import type { FleetTick, NodeId, NodeUpdate, ServerMessage } from "../shared/types";
+import {
+  EXEC_STREAM_TYPE,
+  type ExecResult,
+  type FleetTick,
+  type NodeId,
+  type NodeUpdate,
+  type ServerMessage,
+  type StorageReport,
+} from "../shared/types";
 import { FleetBusyError, FleetCollector } from "./collector";
-import { NODES, NODE_IDS, SERVER_PORT } from "./config";
+import { HISTORY_FILE, NODES, NODE_IDS, SERVER_PORT } from "./config";
 import { ProbeError } from "./fabric-probe";
+import { loadHistory, saveHistory } from "./history-file";
 import {
   type AccessDenial,
   checkAccess,
@@ -13,20 +23,30 @@ import {
   tokenMatches,
 } from "./security";
 import { sshTerminalArgs } from "./ssh";
+import { hasFinalList, STORAGE_SCAN, storageReport } from "./storage-scan";
 import { execTargets, isConfiguredNode } from "./targets";
+import { TerminalFlow } from "./terminal-flow";
 
 const DIST_DIR = path.resolve(import.meta.dir, "../dist");
 const MAX_TERMINALS = 8;
 const MAX_COMMAND_LENGTH = 4096;
+const EXEC_TIMEOUT_MS = 30_000;
+const SCAN_TIMEOUT_MS = 25_000;
+const SCAN_REPORT_INTERVAL_MS = 100;
 const MAX_REQUEST_BODY_BYTES = 64 * 1024;
 const MAX_WS_BACKLOG_BYTES = 4 * 1024 * 1024;
+/** Quitting waits no longer than this for a slow disk; without the save, charts start empty. */
+const HISTORY_SAVE_LIMIT_MS = 1000;
 
 type WsData =
   | { kind: "telemetry"; sparseNodes: boolean }
   | {
       kind: "terminal";
       nodeId: NodeId;
+      /** The browser acknowledges output. Tabs from older builds do not. */
+      acks: boolean;
       proc?: Bun.Subprocess;
+      flow?: TerminalFlow;
     };
 
 const policy = createAccessPolicy(SERVER_PORT, process.env.SPARKPIT_TOKEN || undefined);
@@ -123,17 +143,114 @@ function broadcastTick(tick: FleetTick): void {
     if (ws.data.kind !== "telemetry") continue;
     if (ws.data.sparseNodes) {
       if (!sparseFrame) sparseFrame = JSON.stringify({ type: "tick", payload: tick } satisfies ServerMessage);
-      ws.send(sparseFrame);
+      ws.send(sparseFrame, true);
     } else {
       if (!legacyFrame) {
         legacyFrame = JSON.stringify({ type: "tick", payload: legacyNodeTick(tick) } satisfies ServerMessage);
       }
-      ws.send(legacyFrame);
+      ws.send(legacyFrame, true);
     }
   }
 }
 
-collector = await FleetCollector.start(broadcastTick);
+collector = await FleetCollector.start(broadcastTick, loadHistory(HISTORY_FILE, NODES));
+
+function failedResult(nodeId: NodeId, reason: unknown): ExecResult {
+  const busy = reason instanceof FleetBusyError;
+  if (!busy) console.error(`Command failed on ${nodeId}:`, reason);
+  return {
+    nodeId,
+    sshHost: NODES[nodeId].sshHost,
+    exitCode: -1,
+    stdout: "",
+    stderr: busy ? reason.message : "internal error",
+    durationMs: 0,
+    truncated: false,
+    timedOut: false,
+    // Only a refusal at the limit proves that nothing was started.
+    outcome: busy ? "not-run" : "unknown",
+  };
+}
+
+/** Sends each node's result as one JSON line the moment that node finishes. */
+function streamExec(targets: readonly NodeId[], command: string): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  let connected = true;
+  return new ReadableStream({
+    async start(controller) {
+      await Promise.all(
+        targets.map(async (id) => {
+          const result = await collector
+            .execOnNode(id, command, EXEC_TIMEOUT_MS)
+            .catch((err) => failedResult(id, err));
+          if (connected) controller.enqueue(encoder.encode(`${JSON.stringify(result)}\n`));
+        })
+      );
+      if (connected) controller.close();
+    },
+    cancel() {
+      // The client left. Its commands still run to their own end or deadline; only the results are dropped.
+      connected = false;
+    },
+  });
+}
+
+/**
+ * Scans a node's disk. A client that takes a stream also gets what was found so far, as JSON lines that each
+ * replace the one before; a quick scan has none, and answers with plain JSON.
+ */
+async function analyzeStorage(nodeId: NodeId, wantsStream: boolean): Promise<Response> {
+  const encoder = new TextEncoder();
+  let connected = true;
+  let lines!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      lines = controller;
+    },
+    cancel() {
+      // As in streamExec: the scan still runs to its own end or deadline.
+      connected = false;
+    },
+  });
+  const send = (report: StorageReport) => {
+    if (connected) lines.enqueue(encoder.encode(`${JSON.stringify(report)}\n`));
+  };
+
+  const streaming = Promise.withResolvers<null>();
+  let latest = { stdout: "", stderr: "" };
+  let timer: Timer | undefined;
+  const onOutput = (stdout: string, stderr: string) => {
+    latest = { stdout, stderr };
+    timer ??= setTimeout(() => {
+      timer = undefined;
+      send({ running: true, output: storageReport(latest.stdout, latest.stderr) });
+      streaming.resolve(null);
+    }, SCAN_REPORT_INTERVAL_MS);
+  };
+  const scan = collector
+    .execOnNode(nodeId, STORAGE_SCAN, SCAN_TIMEOUT_MS, wantsStream ? onOutput : undefined)
+    .finally(() => clearTimeout(timer))
+    .then((res) => ({
+      nodeId,
+      output: storageReport(res.stdout, res.stderr),
+      durationMs: res.durationMs,
+      exitCode: res.exitCode,
+      // A scan can also be killed with an exit status that does not show it.
+      truncated: res.truncated || !(hasFinalList(res.stdout) || res.timedOut || res.outcome),
+      timedOut: res.timedOut,
+      outcome: res.outcome,
+    }));
+
+  const quick = await Promise.race([scan, streaming.promise]);
+  if (quick) return json(quick);
+  scan
+    .then((report) => {
+      send(report);
+      if (connected) lines.close();
+    })
+    .catch((err) => lines.error(err));
+  return respond(body, 200, { "Content-Type": EXEC_STREAM_TYPE, "Cache-Control": "no-store" });
+}
 
 async function handleApi(req: Request, url: URL): Promise<Response> {
   const route = `${req.method} ${url.pathname}`;
@@ -164,8 +281,20 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
     const targets = execTargets(NODE_IDS, body);
     if (!targets) return json({ error: "targets must be a nonempty array of configured node IDs" }, 400);
 
-    const results = await Promise.all(
-      targets.map((id) => collector.execOnNode(id, command, 30000))
+    if (req.headers.get("accept") === EXEC_STREAM_TYPE) {
+      return respond(streamExec(targets, command), 200, {
+        "Content-Type": EXEC_STREAM_TYPE,
+        "Cache-Control": "no-store",
+      });
+    }
+
+    const settled = await Promise.allSettled(
+      targets.map((id) => collector.execOnNode(id, command, EXEC_TIMEOUT_MS))
+    );
+    // An error status would hide every result, so it is only for a request that has none.
+    if (settled.every((outcome) => outcome.status === "rejected")) throw settled[0].reason;
+    const results = settled.map((outcome, i) =>
+      outcome.status === "fulfilled" ? outcome.value : failedResult(targets[i], outcome.reason)
     );
     return json({ command, results });
   }
@@ -189,6 +318,8 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
       logs: res.stdout || res.stderr,
       exitCode: res.exitCode,
       truncated: res.truncated,
+      timedOut: res.timedOut,
+      outcome: res.outcome,
     });
   }
 
@@ -209,42 +340,77 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
   if (route === "GET /api/storage/analyze") {
     const nodeParam = url.searchParams.get("node");
     if (!isValidNodeId(nodeParam)) return json({ error: "invalid node" }, 400);
-    const res = await collector.execOnNode(
-      nodeParam,
-      [
-        "echo '=== TOP HOME DIRECTORIES ==='",
-        "du -h --max-depth=2 ~ 2>/dev/null | sort -hr | head -n 16",
-        "echo '=== DOCKER DISK ==='",
-        "docker system df 2>/dev/null || true",
-      ].join("; "),
-      25000
-    );
-    return json({
-      nodeId: nodeParam,
-      output: res.stdout || res.stderr,
-      durationMs: res.durationMs,
-      timedOut: res.timedOut,
-    });
+    return analyzeStorage(nodeParam, req.headers.get("accept") === EXEC_STREAM_TYPE);
   }
 
   return json({ error: "not found" }, 404);
 }
 
-function serveStatic(url: URL): Response {
+/** Gzipped copies of the built scripts and styles, each made on its first request. */
+const gzippedAssets = new Map<string, Uint8Array<ArrayBuffer>>();
+
+/** Files under /assets have their content hash in the name, so a given URL never changes. */
+function serveAsset(req: Request, file: string): Response {
+  const asset = Bun.file(file);
+  const headers: Record<string, string> = {
+    "Content-Type": asset.type,
+    // `private`: the server only gives these to an authorized browser.
+    "Cache-Control": "private, max-age=31536000, immutable",
+    // Firefox ignores `immutable` over plain http and revalidates on reload.
+    ETag: `W/"${path.basename(file)}"`,
+    Vary: "Accept-Encoding",
+  };
+  if (etagMatches(req, headers.ETag)) return respond(null, 304, headers);
+  if (!/\.(js|css)$/.test(file) || !acceptsGzip(req)) return respond(asset, 200, headers);
+
+  let body = gzippedAssets.get(file);
+  if (!body) {
+    body = Bun.gzipSync(fs.readFileSync(file));
+    gzippedAssets.set(file, body);
+  }
+  return respond(body, 200, { ...headers, "Content-Encoding": "gzip" });
+}
+
+function acceptsGzip(req: Request): boolean {
+  return /\bgzip\b(?!\s*;\s*q=0(\.0*)?\s*(,|$))/i.test(req.headers.get("accept-encoding") ?? "");
+}
+
+function etagMatches(req: Request, etag: string): boolean {
+  return (req.headers.get("if-none-match") ?? "").split(",").some((tag) => tag.trim() === etag);
+}
+
+function serveStatic(req: Request, url: URL): Response {
   const indexFile = path.join(DIST_DIR, "index.html");
   if (!fs.existsSync(indexFile)) {
     return respond("SparkPit API online. Run `bun run build` to serve the UI.", 503);
   }
   const candidate = path.join(DIST_DIR, url.pathname);
   const insideDist = candidate.startsWith(DIST_DIR + path.sep);
-  const file = insideDist && fs.existsSync(candidate) && fs.statSync(candidate).isFile() ? candidate : indexFile;
-  return new Response(Bun.file(file), { headers: SECURITY_HEADERS });
+  const found = insideDist && fs.existsSync(candidate) && fs.statSync(candidate).isFile();
+  if (url.pathname.startsWith("/assets/")) {
+    // A tab from before an upgrade may ask for a file that is gone. Never answer that with the page.
+    return found ? serveAsset(req, candidate) : respond("Not found", 404, { "Cache-Control": "no-store" });
+  }
+
+  const file = found ? candidate : indexFile;
+  const body = fs.readFileSync(file);
+  const headers = {
+    "Content-Type": Bun.file(file).type,
+    "Cache-Control": "no-cache",
+    ETag: `W/"${Bun.hash(body).toString(36)}"`,
+  };
+  if (etagMatches(req, headers.ETag)) return respond(null, 304, headers);
+  return respond(body, 200, headers);
 }
 
 const server = Bun.serve<WsData>({
   port: SERVER_PORT,
   hostname: "127.0.0.1",
   maxRequestBodySize: MAX_REQUEST_BODY_BYTES,
+  // Bun cuts a response that is quiet for this long, 10 s by default. The slowest remote
+  // command is quiet for 35 s: EXEC_TIMEOUT_MS, then the backstop in runSsh. Also keep this
+  // above MAX_SILENCE_MS in src/api.ts, so that the page's own limit is the first to end a wait.
+  idleTimeout: 60,
   async fetch(req, srv) {
     const url = new URL(req.url);
 
@@ -263,7 +429,10 @@ const server = Bun.serve<WsData>({
     const denial = checkAccess(req, policy);
     const isPage = !url.pathname.startsWith("/api/") && !url.pathname.startsWith("/ws/");
     if (denial === "auth" && isPage) {
-      return respond(LOCKED_PAGE, 401, { "Content-Type": "text/html; charset=utf-8" });
+      return respond(LOCKED_PAGE, 401, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
     }
     if (denial) {
       return json({ error: DENIAL_MESSAGES[denial] }, denial === "auth" ? 401 : 403);
@@ -278,7 +447,8 @@ const server = Bun.serve<WsData>({
       const nodeParam = url.searchParams.get("node");
       if (!isValidNodeId(nodeParam)) return respond("Invalid node", 400);
       if (openTerminals >= MAX_TERMINALS) return respond("Too many open terminals", 429);
-      if (!srv.upgrade(req, { data: { kind: "terminal", nodeId: nodeParam } })) return respond("Upgrade failed", 400);
+      const acks = url.searchParams.get("ack") === "1";
+      if (!srv.upgrade(req, { data: { kind: "terminal", nodeId: nodeParam, acks } })) return respond("Upgrade failed", 400);
       openTerminals++;
       return;
     }
@@ -295,32 +465,41 @@ const server = Bun.serve<WsData>({
     }
 
     if (req.method !== "GET" && req.method !== "HEAD") return respond("Method not allowed", 405);
-    return serveStatic(url);
+    return serveStatic(req, url);
   },
   websocket: {
+    // Only frames sent with `compress` set are deflated: telemetry, not terminals.
+    // "shared" is deliberate: the "dedicated" and sized modes compress telemetry far worse in Bun 1.3.
+    perMessageDeflate: { compress: "shared", decompress: false },
     open(ws) {
       if (ws.data.kind === "telemetry") {
         // Flush first so the snapshot and the next tick do not overlap.
         collector.flush();
-        ws.send(JSON.stringify({ type: "init", payload: collector.getPayload() } satisfies ServerMessage));
+        ws.send(JSON.stringify({ type: "init", payload: collector.getPayload() } satisfies ServerMessage), true);
         telemetryClients.add(ws);
         return;
       }
 
       // Streaming decode: a multi-byte character may straddle two PTY chunks.
       const decoder = new TextDecoder();
+      const send = (data: string) => ws.send(JSON.stringify({ type: "output", data }));
+      const flow = ws.data.acks ? new TerminalFlow(send) : undefined;
+      ws.data.flow = flow;
       const proc = Bun.spawn(sshTerminalArgs(NODES[ws.data.nodeId].sshHost), {
         env: { ...process.env, TERM: "xterm-256color", COLORTERM: "truecolor" },
         terminal: {
           cols: 100,
           rows: 28,
           data(_term, chunk) {
-            ws.send(JSON.stringify({ type: "output", data: decoder.decode(chunk, { stream: true }) }));
+            const data = decoder.decode(chunk, { stream: true });
+            if (flow) flow.output(data);
+            else send(data);
           },
         },
       });
       ws.data.proc = proc;
       proc.exited.then((code) => {
+        flow?.finish();
         ws.send(JSON.stringify({ type: "exit", code }));
         ws.close();
       });
@@ -336,6 +515,8 @@ const server = Bun.serve<WsData>({
       const parsed = frame as { type?: string; data?: unknown; cols?: unknown; rows?: unknown };
       if (parsed.type === "input" && typeof parsed.data === "string") {
         ws.data.proc.terminal.write(parsed.data);
+      } else if (parsed.type === "ack") {
+        ws.data.flow?.acknowledge(parsed.data);
       } else if (parsed.type === "resize") {
         const cols = Math.max(20, Math.min(300, Math.floor(Number(parsed.cols) || 100)));
         const rows = Math.max(6, Math.min(120, Math.floor(Number(parsed.rows) || 28)));
@@ -354,14 +535,27 @@ const server = Bun.serve<WsData>({
   },
 });
 
+// Before 1.4, Bun ran its garbage collector several times a second in a nearly idle server.
+if (Bun.semver.order(Bun.version, "1.4.0") < 0) {
+  console.log(`You have Bun ${Bun.version}. Bun 1.4 or newer lowers SparkPit's background CPU use.`);
+}
 console.log(`SparkPit Control Plane listening on http://127.0.0.1:${server.port}`);
 console.log("Open this link once to authorize your browser:");
 console.log(`  http://127.0.0.1:${server.port}/auth?token=${policy.token}`);
 
-function shutdown(): void {
+let stopping = false;
+async function shutdown(): Promise<void> {
+  if (stopping) return; // one Ctrl-C can arrive twice, from the terminal and from `bun run`
+  stopping = true;
   collector.stop();
   server.stop();
+  await Promise.race([
+    saveHistory(HISTORY_FILE, NODES, collector.getPayload().history),
+    Bun.sleep(HISTORY_SAVE_LIMIT_MS),
+  ]);
   process.exit(0);
 }
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
+// The terminal window was closed. A handler would undo `nohup`, which leaves no terminal here.
+if (isatty(0) && isatty(1)) process.on("SIGHUP", shutdown);

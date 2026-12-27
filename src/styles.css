@@ -44,17 +44,6 @@ body,
   -webkit-font-smoothing: antialiased;
 }
 
-/* Precision micro-grid chassis texture */
-body {
-  background-image:
-    radial-gradient(circle at 14% 0%, rgba(118, 185, 0, 0.065), transparent 36%),
-    radial-gradient(circle at 86% 0%, rgba(56, 189, 248, 0.065), transparent 36%),
-    linear-gradient(rgba(255, 255, 255, 0.018) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(255, 255, 255, 0.018) 1px, transparent 1px);
-  background-size: 100% 100%, 100% 100%, 28px 28px, 28px 28px;
-  background-attachment: fixed;
-}
-
 .mono {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -226,18 +215,11 @@ body {
   border-radius: 50%;
   background: var(--spark0);
   box-shadow: 0 0 8px var(--spark0);
-  animation: pulse 2s ease-in-out infinite;
 }
 
 .pulse-dot.offline {
   background: var(--crimson);
   box-shadow: 0 0 8px var(--crimson);
-  animation: none;
-}
-
-@keyframes pulse {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.45; transform: scale(0.85); }
 }
 
 .spin {
@@ -262,11 +244,13 @@ body {
 }
 
 /* Stays below the top bar so an action taken far down a long table still shows its result. */
-.sticky-notice {
+.sticky-notices {
   position: sticky;
   top: 62px;
   z-index: 30;
-  background: linear-gradient(var(--crimson-dim), var(--crimson-dim)), var(--bg-panel);
+  max-height: 40vh;
+  overflow-y: auto;
+  background: var(--bg-panel);
 }
 
 /* Main Workspace */
@@ -666,9 +650,9 @@ body {
   color: var(--fg-secondary);
 }
 
+/* Bars snap to each value: sliding them would lay the page out on every frame between updates. */
 .seg-bar-fill {
   height: 100%;
-  transition: width 350ms ease;
 }
 
 .legend-row {
@@ -716,7 +700,6 @@ body {
 
 .core-bar-fill {
   width: 100%;
-  transition: height 300ms ease;
 }
 
 .core-id {
@@ -852,10 +835,14 @@ body {
   overflow: hidden;
 }
 
-/* Dashes run from the first end's accent to the second's; still and dim until traffic flows. */
+/*
+ * Dashes run from the first end's accent to the second's; still and dim until traffic flows.
+ * The lane hangs off the left edge so that shifting it right leaves no gap. It has no animation:
+ * even a slow one would keep the browser drawing between updates.
+ */
 .lane-flow {
   position: absolute;
-  inset: 0;
+  inset: 0 0 0 -84px;
   opacity: 0.22;
   background: repeating-linear-gradient(
     90deg,
@@ -871,12 +858,7 @@ body {
 
 .lane-flow.flowing {
   opacity: 0.95;
-  animation: flowRight 1.6s linear infinite;
-}
-
-@keyframes flowRight {
-  from { background-position: 0 0; }
-  to { background-position: 84px 0; }
+  transform: translateX(var(--lane-offset));
 }
 
 .lane-ends {
@@ -1063,6 +1045,18 @@ body {
   vertical-align: middle;
 }
 
+.container-table td {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Names often differ only at the end. They wrap: unlike a status, a name does not change. */
+.container-table td:nth-child(2) {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
 .data-table tr:hover td {
   background: rgba(255, 255, 255, 0.025);
 }
@@ -1077,10 +1071,82 @@ body {
   gap: 5px;
 }
 
+/* The one container whose action is running stands out from buttons that are only blocked. */
+.controls > [aria-busy="true"] .btn:disabled {
+  border-color: var(--amber);
+  color: var(--amber);
+  opacity: 1;
+}
+
 .data-table .empty {
   text-align: center;
   padding: 24px;
   color: var(--fg-muted);
+}
+
+/* Columns do not depend on the content and only names wrap, so a changed status cannot move any button. */
+.container-table {
+  table-layout: fixed;
+  min-width: 940px;
+}
+
+.container-table:not(.long) th:nth-child(1) { width: 10%; }
+.container-table:not(.long) th:nth-child(2) { width: 21%; }
+.container-table:not(.long) th:nth-child(4) { width: 112px; }
+.container-table:not(.long) th:nth-child(5) { width: 20%; }
+.container-table:not(.long) th:nth-child(7) { width: 176px; }
+
+/* Tells about a dropped click to the left of the button, without moving anything. */
+.click-missed {
+  position: fixed;
+  z-index: 40;
+  transform: translateX(calc(-100% - 8px));
+  padding: 4px 8px;
+  border: 1px solid var(--amber);
+  background: var(--bg-panel-raised);
+  color: var(--amber);
+  font-size: 11px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+/*
+ * Fleets with many containers: every row stays in the page, but the browser skips style, layout and
+ * paint for Sparks that are off screen. That needs blocks instead of table boxes, so columns are fixed.
+ */
+.data-table.long,
+.long thead,
+.long tbody {
+  display: block;
+}
+
+.data-table.long {
+  min-width: 1000px;
+}
+
+.long tbody {
+  content-visibility: auto;
+  contain-intrinsic-size: auto calc(var(--rows) * 39px);
+}
+
+.long tr {
+  display: grid;
+  grid-template-columns: 10% minmax(0, 1.3fr) minmax(0, 1fr) 112px minmax(0, 1.1fr) minmax(0, 1fr) 176px;
+  align-items: center;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.045);
+}
+
+.long :is(th, td) {
+  border-bottom: 0;
+}
+
+.long .empty {
+  grid-column: 1 / -1;
+}
+
+/* Beside skipped content, Chromium runs the whole page for every frame of an animation. */
+:root:has(.data-table.long) .pulse-dot {
+  animation: none;
 }
 
 .btn-row {
@@ -1145,8 +1211,12 @@ body {
 /* Terminal & Broadcast Console */
 .terminal-shell {
   height: 430px;
+  /* Scrolling to a terminal also shows its header, clear of the top bar. */
+  scroll-margin: 110px 0 16px;
   background: #06080b;
   padding: 6px;
+  /* While the window edge is dragged, the terminal can be wider than its pane. */
+  overflow: clip;
 }
 
 .cmd-form {
@@ -1256,7 +1326,8 @@ td.amber {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .pulse-dot, .spin, .lane-flow.flowing {
+  .spin, .lane-flow.flowing {
     animation: none;
+    transform: none;
   }
 }

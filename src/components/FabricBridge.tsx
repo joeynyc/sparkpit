@@ -1,9 +1,11 @@
 import { Activity, Network, RefreshCw, Zap } from "lucide-react";
 import { useState } from "react";
 import { directionBps, type FabricLink, type FabricLinkEnd } from "../../shared/fabric-links";
+import { hasReading } from "../../shared/fleet-state";
 import type { FabricProbeResult, NodeId, NodeSnapshot, ProbePath } from "../../shared/types";
 import { errorMessage, postJson } from "../api";
 import { formatBps, formatBytes, formatGbe } from "../utils/format";
+import { nextLaneOffset } from "../utils/lane";
 
 interface FabricBridgeProps {
   nodes: NodeSnapshot[];
@@ -13,7 +15,6 @@ interface FabricBridgeProps {
 
 /** Below this a link carries only background chatter (ARP, LLDP) and its lane stays still. */
 const FLOW_MIN_BPS = 1024;
-const FLOW_FAST_BPS = 50_000_000;
 
 const pairKey = (source: NodeId, target: NodeId) => `${source}>${target}`;
 
@@ -88,18 +89,20 @@ function LinkMeta({ link }: { link: FabricLink }) {
   );
 }
 
+/** The dashes take one step per sample, in a redraw the new numbers cause anyway. */
 function LaneTrack({ link, reverse = false }: { link: FabricLink; reverse?: boolean }) {
   const active = link.state === "ACTIVE";
   const flowing = active && link.flowBps >= FLOW_MIN_BPS;
+  // One end sets the pace, so a lane moves the same whether or not its ends report together.
+  const { node } = link.ends[0];
+  const [lane, setLane] = useState({ node, offset: 0 });
+  if (lane.node !== node) setLane({ node, offset: nextLaneOffset(lane.offset, link.flowBps, reverse) });
   return (
     <div className="lane-track" aria-hidden="true">
       {active && (
         <div
           className={flowing ? "lane-flow flowing" : "lane-flow"}
-          style={flowing ? {
-            animationDuration: link.flowBps > FLOW_FAST_BPS ? "0.45s" : "1.6s",
-            animationDirection: reverse ? "reverse" : "normal",
-          } : undefined}
+          style={flowing ? { ["--lane-offset" as string]: `${lane.offset}px` } : undefined}
         />
       )}
     </div>
@@ -193,7 +196,7 @@ function InterfacePanel({ node }: { node: NodeSnapshot }) {
       {!node.connected ? (
         <p className="fabric-note">Node offline. No live interface data.</p>
       ) : node.interfaces.length === 0 ? (
-        <p className="fabric-note">No interfaces reported.</p>
+        <p className="fabric-note">{hasReading(node, "interfaces") ? "No interfaces reported." : "Interfaces not read yet."}</p>
       ) : (
         <div className="table-scroll">
           <table className="data-table interface-table" aria-label={`${node.label} network interfaces`}>

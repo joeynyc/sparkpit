@@ -4,22 +4,41 @@ import "@xterm/xterm/css/xterm.css";
 import { Play, Radio, RotateCw, Terminal as TermIcon, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ExecResult, NodeId, NodeSnapshot } from "../../shared/types";
-import { errorMessage, postJson } from "../api";
+import { errorMessage, execOnNodes, RefusedError } from "../api";
+import { HeldOutput } from "../utils/held-output";
+import { arriveAtPanes, firstPanes, includeAllOpen, leavePanes, togglePane } from "../utils/panes";
+import { SettledResize } from "../utils/settled-resize";
+import { ExecResultGrid } from "./ExecResultGrid";
 
 type TerminalFrame = { type: "output"; data: string } | { type: "exit"; code: number };
 
+/** Characters parsed between two acknowledgements, well below what the server lets a tab fall behind. */
+const ACK_EVERY = 32 * 1024;
+
 interface SshTerminalPaneProps {
   node: NodeSnapshot;
+  visible: boolean;
+  requested: boolean;
   onSocketChange: (id: NodeId, socket: WebSocket | undefined) => void;
   onClose: () => void;
 }
 
-function SshTerminalPane({ node, onSocketChange, onClose }: SshTerminalPaneProps) {
+function SshTerminalPane({ node, visible, requested, onSocketChange, onClose }: SshTerminalPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const outputRef = useRef<HeldOutput | null>(null);
   const [status, setStatus] = useState<"connecting" | "live" | "closed">("connecting");
   const [session, setSession] = useState(0);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `session` is the reconnect trigger
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only coming back to the view replaces an ended shell
+  useEffect(() => {
+    outputRef.current?.setVisible(visible);
+    if (visible && status === "closed") setSession((s) => s + 1);
+  }, [visible]);
+
+  useEffect(() => {
+    if (requested) containerRef.current?.scrollIntoView({ block: "nearest" });
+  }, [requested]);
+
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -44,8 +63,17 @@ function SshTerminalPane({ node, onSocketChange, onClose }: SshTerminalPaneProps
     term.loadAddon(fit);
     term.open(el);
     fit.fit();
+    if (session > 0) term.writeln("\x1b[33m[Previous SSH session ended. This is a new one.]\x1b[0m");
+    // Acknowledged once parsed, so output still held counts as outstanding.
+    const output = new HeldOutput((text) =>
+      term.write(text, () => {
+        parsed += text.length;
+        acknowledge();
+      })
+    );
+    outputRef.current = output;
 
-    const ws = new WebSocket(`ws://${window.location.host}/ws/terminal?node=${encodeURIComponent(node.id)}`);
+    const ws = new WebSocket(`ws://${window.location.host}/ws/terminal?node=${encodeURIComponent(node.id)}&ack=1`);
     setStatus("connecting");
 
     const syncSize = () => {
@@ -53,6 +81,15 @@ function SshTerminalPane({ node, onSocketChange, onClose }: SshTerminalPaneProps
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
       }
+    };
+
+    // The server holds output back until earlier output is acknowledged. Counts are session totals.
+    let parsed = 0;
+    let acked = 0;
+    const acknowledge = () => {
+      if (parsed - acked < ACK_EVERY || ws.readyState !== WebSocket.OPEN) return;
+      acked = parsed;
+      ws.send(JSON.stringify({ type: "ack", data: parsed }));
     };
 
     ws.onopen = () => {
@@ -63,8 +100,9 @@ function SshTerminalPane({ node, onSocketChange, onClose }: SshTerminalPaneProps
     ws.onmessage = (ev) => {
       const frame = JSON.parse(ev.data) as TerminalFrame;
       if (frame.type === "output") {
-        term.write(frame.data);
+        output.add(frame.data);
       } else {
+        output.flush();
         term.writeln(`\r\n\x1b[31m[SSH session exited with code ${frame.code}]\x1b[0m`);
         setStatus("closed");
         onSocketChange(node.id, undefined);
@@ -73,23 +111,31 @@ function SshTerminalPane({ node, onSocketChange, onClose }: SshTerminalPaneProps
     ws.onclose = (ev) => {
       setStatus("closed");
       onSocketChange(node.id, undefined);
+      output.flush();
       if (!ev.wasClean) term.writeln("\r\n\x1b[31m[Terminal connection lost or refused]\x1b[0m");
     };
 
     const input = term.onData((data) => {
       if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "input", data }));
     });
-    const resizeObserver = new ResizeObserver(syncSize);
+    const resize = new SettledResize(syncSize);
+    const resizeObserver = new ResizeObserver(([entry]) => {
+      // A pane out of sight has no size to take on.
+      if (entry.contentRect.width > 0) resize.change();
+      else resize.cancel();
+    });
     resizeObserver.observe(el);
 
     return () => {
       resizeObserver.disconnect();
+      resize.cancel();
       input.dispose();
       ws.onopen = null;
       ws.onmessage = null;
       ws.onclose = null;
       onSocketChange(node.id, undefined);
       ws.close();
+      output.discard();
       term.dispose();
     };
   }, [node.id, node.accent, onSocketChange, session]);
@@ -132,21 +178,23 @@ const DEFAULT_COMMAND =
 
 interface OpsTerminalViewProps {
   nodes: Record<NodeId, NodeSnapshot>;
-  initialNodeId?: NodeId;
+  /** False while another tab is shown. The view stays mounted so that its shells and results survive. */
+  visible: boolean;
+  /** The node whose SSH button led here; undefined after arriving from the nav. */
+  requestedNodeId?: NodeId;
 }
 
-export default function OpsTerminalView({ nodes, initialNodeId }: OpsTerminalViewProps) {
+export default function OpsTerminalView({ nodes, visible, requestedNodeId }: OpsTerminalViewProps) {
   const nodeIds = Object.keys(nodes);
-  const [openIds, setOpenIds] = useState<NodeId[]>(() => {
-    if (initialNodeId !== undefined) return nodeIds.filter((id) => id === initialNodeId);
-    return nodeIds.length <= 2 ? nodeIds : [];
-  });
+  const [panes, setPanes] = useState(() => firstPanes(nodeIds, requestedNodeId));
   const [command, setCommand] = useState(DEFAULT_COMMAND);
   // Independent of the open panes: a command goes to the whole fleet unless a node was singled out.
   const [targets, setTargets] = useState<NodeId[]>(() =>
-    initialNodeId !== undefined ? nodeIds.filter((id) => id === initialNodeId) : nodeIds
+    requestedNodeId !== undefined ? nodeIds.filter((id) => id === requestedNodeId) : nodeIds
   );
   const [running, setRunning] = useState(false);
+  // The nodes the latest command was sent to, in fleet order, and the results that have arrived so far.
+  const [sentTo, setSentTo] = useState<NodeId[]>([]);
   const [results, setResults] = useState<ExecResult[]>([]);
   const [execError, setExecError] = useState<string | null>(null);
   const [syncInput, setSyncInput] = useState("");
@@ -156,30 +204,51 @@ export default function OpsTerminalView({ nodes, initialNodeId }: OpsTerminalVie
     setSockets((prev) => prev[id] === socket ? prev : { ...prev, [id]: socket });
   }, []);
 
-  const paneIds = nodeIds.filter((id) => openIds.includes(id));
-  const recipients = paneIds.map((id) => sockets[id]).filter((ws): ws is WebSocket => ws !== undefined);
-  const allLive = paneIds.length > 0 && recipients.length === paneIds.length;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only arriving and leaving count, not a nav click while already here
+  useEffect(() => {
+    if (visible) {
+      setPanes((prev) => arriveAtPanes(prev, requestedNodeId));
+      if (requestedNodeId !== undefined) setTargets([requestedNodeId]);
+      return;
+    }
+    // Terminals and results are kept. What a click would send, and where to, starts over.
+    setPanes(leavePanes);
+    setTargets(nodeIds);
+    setCommand(DEFAULT_COMMAND);
+    setSyncInput("");
+  }, [visible]);
 
-  const togglePane = (id: NodeId) => {
-    setOpenIds((prev) => prev.includes(id) ? prev.filter((openId) => openId !== id) : [...prev, id]);
+  const paneIds = nodeIds.filter((id) => panes.open.includes(id));
+  const recipientIds = paneIds.filter((id) => panes.recipients.includes(id));
+  const recipients = recipientIds.map((id) => sockets[id]).filter((ws): ws is WebSocket => ws !== undefined);
+  const allLive = recipientIds.length > 0 && recipients.length === recipientIds.length;
+  const leftOut = paneIds.length - recipientIds.length;
+
+  const toggle = (id: NodeId) => {
+    setPanes((prev) => togglePane(prev, id));
     // A draft intended for the old recipient set must not follow the operator to a new one.
     setSyncInput("");
   };
 
   const execute = async (cmd: string) => {
     if (running || targets.length === 0 || !cmd.trim()) return;
+    const sendTo = nodeIds.filter((id) => targets.includes(id));
     setCommand(cmd);
     setRunning(true);
+    setSentTo(sendTo);
     setResults([]);
     setExecError(null);
     try {
-      const res = await postJson<{ results: ExecResult[] }>("/api/exec", {
-        nodes: nodeIds.filter((id) => targets.includes(id)),
-        command: cmd,
-      });
-      setResults(res.results);
+      for await (const arrived of execOnNodes(sendTo, cmd)) {
+        setResults((prev) => [...prev, ...arrived]);
+      }
     } catch (err) {
-      setExecError(errorMessage(err));
+      if (err instanceof RefusedError) {
+        setSentTo([]);
+        setExecError(`Command was not run: ${err.message}`);
+      } else {
+        setExecError(`Results are incomplete: ${errorMessage(err)}`);
+      }
     } finally {
       setRunning(false);
     }
@@ -268,35 +337,11 @@ export default function OpsTerminalView({ nodes, initialNodeId }: OpsTerminalVie
 
           {execError && (
             <div className="notice-error" role="alert">
-              Command was not run: {execError}
+              {execError}
             </div>
           )}
 
-          {results.length > 0 && (
-            <div className="fleet-grid">
-              {results.map((r) => {
-                const flags = [r.timedOut && "TIMED OUT", r.truncated && "OUTPUT TRUNCATED"].filter(Boolean);
-                const ok = r.exitCode === 0 && flags.length === 0;
-                return (
-                  <div key={r.nodeId} className="telemetry-box">
-                    <div className="telemetry-box-head">
-                      <span className="telemetry-box-label" style={{ color: nodes[r.nodeId].accent }}>
-                        {nodes[r.nodeId].label} ({r.sshHost})
-                      </span>
-                      <span className="mono text-sm" style={{ color: ok ? "var(--spark0)" : "var(--crimson)" }}>
-                        {[`EXIT ${r.exitCode}`, `${r.durationMs}ms`, ...flags].join(" · ")}
-                      </span>
-                    </div>
-                    <pre className="log-pre" style={{ maxHeight: 220 }}>
-                      {r.stdout || (!r.stderr && "(no output)")}
-                      {r.stdout && r.stderr ? "\n" : ""}
-                      {r.stderr}
-                    </pre>
-                  </div>
-                );
-              })}
-            </div>
-          )}
+          <ExecResultGrid nodes={nodes} sentTo={sentTo} results={results} running={running} />
         </div>
       </div>
 
@@ -306,12 +351,12 @@ export default function OpsTerminalView({ nodes, initialNodeId }: OpsTerminalVie
             <TermIcon size={14} color="var(--spark1)" />
             INTERACTIVE SSH TERMINALS
           </div>
-          <span className="mono panel-note">{recipients.length}/{paneIds.length} PANES LIVE</span>
+          <span className="mono panel-note">{paneIds.filter((id) => sockets[id]).length}/{paneIds.length} PANES LIVE</span>
         </div>
         <div className="panel-body stack tight">
           <div className="btn-row tight">
             {nodeIds.map((id) => {
-              const open = openIds.includes(id);
+              const open = panes.open.includes(id);
               return (
                 <button
                   type="button"
@@ -319,7 +364,7 @@ export default function OpsTerminalView({ nodes, initialNodeId }: OpsTerminalVie
                   className={`btn btn-sm ${open ? "btn-primary" : ""}`}
                   aria-pressed={open}
                   title={`${open ? "Close" : "Open"} terminal for ${id}`}
-                  onClick={() => togglePane(id)}
+                  onClick={() => toggle(id)}
                 >
                   {open ? "CLOSE" : "OPEN"} · {nodes[id].label}
                 </button>
@@ -327,9 +372,10 @@ export default function OpsTerminalView({ nodes, initialNodeId }: OpsTerminalVie
             })}
           </div>
           <label htmlFor="terminal-broadcast" className="mono panel-note secondary">
-            BROADCAST TO: {paneIds.length
-              ? paneIds.map((id) => `${nodes[id].label} (${id})`).join(" · ")
-              : "NO OPEN TERMINALS"}
+            BROADCAST TO: {recipientIds.length
+              ? recipientIds.map((id) => `${nodes[id].label} (${id})`).join(" · ")
+              : "NO TERMINALS"}
+            {leftOut > 0 && ` · NOT TO ${leftOut} KEPT OPEN, WHICH MAY HOLD UNFINISHED INPUT`}
           </label>
           <form
             className="cmd-form"
@@ -344,18 +390,44 @@ export default function OpsTerminalView({ nodes, initialNodeId }: OpsTerminalVie
               value={syncInput}
               onChange={(e) => setSyncInput(e.target.value)}
               disabled={!allLive}
-              placeholder={allLive ? "Send a line to the listed terminals..." : "Open terminals; all listed panes must be live to send."}
+              placeholder={
+                allLive
+                  ? "Send a line to the listed terminals..."
+                  : leftOut > 0 && !recipientIds.length
+                    ? "Type in a terminal directly, or include all open ones."
+                    : "Open terminals; all listed panes must be live to send."
+              }
             />
             <button type="submit" className="btn btn-sm btn-primary" disabled={!allLive || !syncInput.trim()}>
-              SYNC SEND
+              SYNC SEND TO {recipientIds.length}
             </button>
+            {leftOut > 0 && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                title="Terminals kept from before may hold unfinished input: your line would be added to it"
+                onClick={() => {
+                  setPanes(includeAllOpen);
+                  setSyncInput("");
+                }}
+              >
+                INCLUDE ALL {paneIds.length} OPEN
+              </button>
+            )}
           </form>
         </div>
       </div>
 
       <div className="fleet-grid">
         {paneIds.map((id) => (
-          <SshTerminalPane key={id} node={nodes[id]} onSocketChange={onSocketChange} onClose={() => togglePane(id)} />
+          <SshTerminalPane
+            key={id}
+            node={nodes[id]}
+            visible={visible}
+            requested={id === requestedNodeId}
+            onSocketChange={onSocketChange}
+            onClose={() => toggle(id)}
+          />
         ))}
       </div>
     </div>

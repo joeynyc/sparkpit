@@ -63,6 +63,9 @@ export interface ListeningPort {
   process: string;
 }
 
+/** The parts of a sample the agent reads by running a command. */
+export type AgentSource = "gpu" | "tLimit" | "interfaces" | "containers" | "ports" | "topProcesses";
+
 /** One sample from the agent running on a node (see server/agent.py). */
 export interface NodeTelemetry {
   hostname: string;
@@ -111,6 +114,11 @@ export interface NodeTelemetry {
   containers: ContainerInfo[];
   topProcesses: TopProcess[];
   ports: ListeningPort[];
+  /**
+   * Sources whose value is not current because their command is slow, hung or broken: its age in seconds,
+   * or null if it was never read and the value is only a placeholder. Absent when all are current.
+   */
+  stale?: Partial<Record<AgentSource, number | null>>;
 }
 
 export interface NodeSnapshot extends NodeTelemetry {
@@ -135,6 +143,8 @@ export interface HistoryPoint {
   memUsedGb: number;
   /** Receive plus transmit across all of the node's fabric interfaces. */
   fabricBps: number;
+  /** The GPU had not been read yet, so the zeros in the gpu fields are not measurements. */
+  gpuMissing?: true;
 }
 
 export interface LocalHostSnapshot {
@@ -170,7 +180,7 @@ export interface FabricProbeResult {
 export interface AlertItem {
   id: string;
   severity: "critical" | "warn";
-  kind: "offline" | "disk" | "thermal" | "memory";
+  kind: "offline" | "disk" | "thermal" | "memory" | "stale";
   nodeId: NodeId;
   title: string;
   detail: string;
@@ -214,4 +224,21 @@ export interface ExecResult {
   /** Output exceeded the server's cap and the command was stopped. */
   truncated: boolean;
   timedOut: boolean;
+  /**
+   * Set when `exitCode` is not the command's own. "not-run": it was never started there. "unknown": ssh failed
+   * or was cut off, so it may have run, may be running still, or may never have started.
+   */
+  outcome?: "not-run" | "unknown";
 }
+
+/** What a disk scan found: so far while `running`, then in all, with how the command ended. */
+export interface StorageReport extends Partial<Pick<ExecResult, "exitCode" | "timedOut" | "truncated" | "outcome">> {
+  output: string;
+  running?: true;
+}
+
+/**
+ * Media type of `POST /api/exec` when asked to send each ExecResult as its own JSON line, in order of completion,
+ * and of `GET /api/storage/analyze` when asked to report what it has found so far.
+ */
+export const EXEC_STREAM_TYPE = "application/x-ndjson";
