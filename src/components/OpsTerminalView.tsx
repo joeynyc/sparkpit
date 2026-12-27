@@ -5,6 +5,7 @@ import { Play, Radio, RotateCw, Terminal as TermIcon, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ExecResult, NodeId, NodeSnapshot } from "../../shared/types";
 import { errorMessage, postJson } from "../api";
+import { SettledResize } from "../utils/settled-resize";
 
 type TerminalFrame = { type: "output"; data: string } | { type: "exit"; code: number };
 
@@ -79,11 +80,17 @@ function SshTerminalPane({ node, onSocketChange, onClose }: SshTerminalPaneProps
     const input = term.onData((data) => {
       if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "input", data }));
     });
-    const resizeObserver = new ResizeObserver(syncSize);
+    const resize = new SettledResize(syncSize);
+    const resizeObserver = new ResizeObserver(([entry]) => {
+      // A pane out of sight has no size to take on.
+      if (entry.contentRect.width > 0) resize.change();
+      else resize.cancel();
+    });
     resizeObserver.observe(el);
 
     return () => {
       resizeObserver.disconnect();
+      resize.cancel();
       input.dispose();
       ws.onopen = null;
       ws.onmessage = null;

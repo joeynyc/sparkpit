@@ -1147,6 +1147,8 @@ body {
   height: 430px;
   background: #06080b;
   padding: 6px;
+  /* While the window edge is dragged, the terminal can be wider than its pane. */
+  overflow: clip;
 }
 
 .cmd-form {
