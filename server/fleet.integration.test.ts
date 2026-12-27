@@ -2,7 +2,7 @@
  * Runs the real server against the fake nodes in demo/ (no hardware, no network)
  * and checks it through its public HTTP and WebSocket API at several fleet sizes.
  */
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -15,6 +15,7 @@ import {
   type NodeId,
   type ServerMessage,
 } from "../shared/types";
+import { execOnNodes, RefusedError } from "../src/api";
 
 const REPO = path.resolve(import.meta.dir, "..");
 const TOKEN = "fleet-integration-test-token-0123456789";
@@ -32,7 +33,11 @@ interface Fleet {
   hosts: string[];
   /** FAKE_STATE_DIR of the fake nodes. */
   stateDir: string;
+  url(route: string): string;
+  headers: Record<string, string>;
   api(route: string, body?: unknown, init?: RequestInit): Promise<Response>;
+  /** Ends the server process, whose signal handler exits at once on SIGTERM. */
+  stop(signal: "SIGTERM" | "SIGKILL"): void;
   /** Makes a node accept one-shot commands but not answer them until the returned function is called. */
   hold(index: number): () => void;
   state(): Promise<FleetStatePayload>;
@@ -118,12 +123,15 @@ async function startFleet(
     ids,
     hosts,
     stateDir,
+    url: (route) => `http://127.0.0.1:${port}${route}`,
+    headers,
     api: (route, body, init) =>
-      fetch(`http://127.0.0.1:${port}${route}`, {
+      fetch(fleet.url(route), {
         ...init,
         headers: { ...headers, ...init?.headers },
         ...(body === undefined ? {} : { method: "POST", body: JSON.stringify(body) }),
       }),
+    stop: (signal) => server.kill(signal),
     hold(index) {
       const file = path.join(stateDir, `hold-${hosts[index]}`);
       writeFileSync(file, "");
@@ -317,7 +325,7 @@ test(
     const early = [await next(), await next(), await next()];
     expect(early.map((result) => result?.nodeId).sort()).toEqual([fleet.ids[0], fleet.ids[2], fleet.ids[3]]);
     const refused = early.find((result) => result?.nodeId === fleet.ids[2]);
-    expect(refused?.exitCode).not.toBe(0);
+    expect(refused?.outcome).toBe("unknown");
     expect(refused?.stderr).toContain("Connection timed out");
 
     release();
@@ -334,7 +342,7 @@ test(
     const release = fleet.hold(1);
     const fillers = await fillNode(fleet, 1);
     const [first, busy, last] = fleet.ids;
-    const notRun = { nodeId: busy, exitCode: -1, notRun: true, stderr: expect.stringContaining("already has 4 commands") };
+    const notRun = { nodeId: busy, exitCode: -1, outcome: "not-run", stderr: expect.stringContaining("already has 4 commands") };
 
     const next = await streamExec(fleet, "hostname # to-stream");
     const streamed = [await next(), await next(), await next()];
@@ -395,16 +403,50 @@ test(
     expect(await next()).toMatchObject({ nodeId: fleet.ids[0] });
     const last = next();
     const logs = fleet.api(`/api/containers/logs?node=${fleet.ids[1]}&name=web`);
-    const cut = Promise.race([last, logs]).then(() => "answered", () => "cut");
+    const scan = fleet.api(`/api/storage/analyze?node=${fleet.ids[1]}`);
+    const cut = Promise.race([last, logs, scan]).then(() => "answered", () => "cut");
 
     // A real delay: the 10 s timer is Bun's own, in the server process, and is checked every few seconds.
     expect(await Promise.race([cut, Bun.sleep(14_000)])).toBeUndefined();
     release();
     expect(await last).toMatchObject({ nodeId: fleet.ids[1], exitCode: 0 });
     expect((await logs).status).toBe(200);
+    expect(await (await scan).json()).toMatchObject({ timedOut: false, output: expect.stringContaining("DOCKER DISK") });
   },
   TEST_TIMEOUT_MS
 );
+
+for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+  test(
+    `the page's client keeps what arrived when the server gets ${signal} mid-run`,
+    async () => {
+      const fleet = await startFleet(3, "ring");
+      const release = fleet.hold(1);
+      // The page asks for a relative URL; everything else is its own code.
+      const realFetch = globalThis.fetch;
+      const spy = spyOn(globalThis, "fetch").mockImplementation(((url: string, init?: RequestInit) =>
+        realFetch(fleet.url(url), { ...init, headers: { ...init?.headers, ...fleet.headers } })) as typeof fetch);
+      const arrived: ExecResult[] = [];
+      let error: unknown;
+      try {
+        for await (const batch of execOnNodes(fleet.ids, "hostname # cut")) {
+          arrived.push(...batch);
+          if (arrived.length === 2) fleet.stop(signal);
+        }
+      } catch (err) {
+        error = err;
+      } finally {
+        spy.mockRestore();
+        release();
+      }
+      // The held node did start the command, so its missing result must not pass for a refusal.
+      expect(fleet.received("cut").sort()).toEqual(fleet.hosts);
+      expect(arrived.map((result) => result.nodeId).sort()).toEqual([fleet.ids[0], fleet.ids[2]]);
+      expect(error).not.toBeInstanceOf(RefusedError);
+    },
+    TEST_TIMEOUT_MS
+  );
+}
 
 test(
   "one node: no fabric, and nothing to probe",

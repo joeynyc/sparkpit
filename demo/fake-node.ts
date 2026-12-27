@@ -540,7 +540,7 @@ if (!TOPOLOGIES.includes(topology)) {
   process.exitCode = 255;
 } else if (offline()) {
   console.error(`ssh: connect to host ${host} port 22: Connection timed out`);
-  process.exitCode = 1;
+  process.exitCode = 255;
 } else if (command === "python3 -u -") {
   await streamTelemetry();
 } else if (!command) {

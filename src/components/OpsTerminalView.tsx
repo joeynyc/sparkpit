@@ -5,6 +5,7 @@ import { Play, Radio, RotateCw, Terminal as TermIcon, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ExecResult, NodeId, NodeSnapshot } from "../../shared/types";
 import { errorMessage, execOnNodes, RefusedError } from "../api";
+import { ExecResultGrid } from "./ExecResultGrid";
 
 type TerminalFrame = { type: "output"; data: string } | { type: "exit"; code: number };
 
@@ -185,7 +186,7 @@ export default function OpsTerminalView({ nodes, initialNodeId }: OpsTerminalVie
         setSentTo([]);
         setExecError(`Command was not run: ${err.message}`);
       } else {
-        setExecError(`Connection lost, the command may still be running on nodes without a result: ${errorMessage(err)}`);
+        setExecError(`Results are incomplete: ${errorMessage(err)}`);
       }
     } finally {
       setRunning(false);
@@ -279,47 +280,7 @@ export default function OpsTerminalView({ nodes, initialNodeId }: OpsTerminalVie
             </div>
           )}
 
-          {sentTo.length > 0 && (
-            <div className="fleet-grid">
-              {sentTo.map((id) => {
-                const r = results.find((result) => result.nodeId === id);
-                if (!r) {
-                  return (
-                    <div key={id} className="telemetry-box">
-                      <div className="telemetry-box-head">
-                        <span className="telemetry-box-label" style={{ color: nodes[id].accent }}>
-                          {nodes[id].label} ({nodes[id].sshHost})
-                        </span>
-                        <span className="mono text-sm icon-label" style={{ color: "var(--amber)" }}>
-                          {running && <RotateCw size={11} aria-hidden="true" className="spin" />}
-                          {running ? "STILL RUNNING" : "NO RESULT"}
-                        </span>
-                      </div>
-                    </div>
-                  );
-                }
-                const flags = [r.timedOut && "TIMED OUT", r.truncated && "OUTPUT TRUNCATED"].filter(Boolean);
-                const ok = r.exitCode === 0 && flags.length === 0;
-                return (
-                  <div key={r.nodeId} className="telemetry-box">
-                    <div className="telemetry-box-head">
-                      <span className="telemetry-box-label" style={{ color: nodes[r.nodeId].accent }}>
-                        {nodes[r.nodeId].label} ({r.sshHost})
-                      </span>
-                      <span className="mono text-sm" style={{ color: ok ? "var(--spark0)" : "var(--crimson)" }}>
-                        {r.notRun ? "NOT RUN" : [`EXIT ${r.exitCode}`, `${r.durationMs}ms`, ...flags].join(" · ")}
-                      </span>
-                    </div>
-                    <pre className="log-pre" style={{ maxHeight: 220 }}>
-                      {r.stdout || (!r.stderr && "(no output)")}
-                      {r.stdout && r.stderr ? "\n" : ""}
-                      {r.stderr}
-                    </pre>
-                  </div>
-                );
-              })}
-            </div>
-          )}
+          <ExecResultGrid nodes={nodes} sentTo={sentTo} results={results} running={running} />
         </div>
       </div>
 

@@ -143,9 +143,9 @@ function broadcastTick(tick: FleetTick): void {
 
 collector = await FleetCollector.start(broadcastTick);
 
-function notRunResult(nodeId: NodeId, reason: unknown): ExecResult {
+function failedResult(nodeId: NodeId, reason: unknown): ExecResult {
   const busy = reason instanceof FleetBusyError;
-  if (!busy) console.error(`Command could not be started on ${nodeId}:`, reason);
+  if (!busy) console.error(`Command failed on ${nodeId}:`, reason);
   return {
     nodeId,
     sshHost: NODES[nodeId].sshHost,
@@ -155,7 +155,8 @@ function notRunResult(nodeId: NodeId, reason: unknown): ExecResult {
     durationMs: 0,
     truncated: false,
     timedOut: false,
-    notRun: true,
+    // Only a refusal at the limit proves that nothing was started.
+    outcome: busy ? "not-run" : "unknown",
   };
 }
 
@@ -169,7 +170,7 @@ function streamExec(targets: readonly NodeId[], command: string): ReadableStream
         targets.map(async (id) => {
           const result = await collector
             .execOnNode(id, command, EXEC_TIMEOUT_MS)
-            .catch((err) => notRunResult(id, err));
+            .catch((err) => failedResult(id, err));
           if (connected) controller.enqueue(encoder.encode(`${JSON.stringify(result)}\n`));
         })
       );
@@ -221,10 +222,10 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
     const settled = await Promise.allSettled(
       targets.map((id) => collector.execOnNode(id, command, EXEC_TIMEOUT_MS))
     );
-    // An error status promises that nothing ran, so it is only for a command that started nowhere.
+    // An error status would hide every result, so it is only for a request that has none.
     if (settled.every((outcome) => outcome.status === "rejected")) throw settled[0].reason;
     const results = settled.map((outcome, i) =>
-      outcome.status === "fulfilled" ? outcome.value : notRunResult(targets[i], outcome.reason)
+      outcome.status === "fulfilled" ? outcome.value : failedResult(targets[i], outcome.reason)
     );
     return json({ command, results });
   }

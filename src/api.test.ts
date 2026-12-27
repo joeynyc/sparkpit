@@ -1,4 +1,4 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, jest, spyOn, test } from "bun:test";
 import { EXEC_STREAM_TYPE, type ExecResult } from "../shared/types";
 import { execOnNodes, RefusedError } from "./api";
 
@@ -76,10 +76,68 @@ test("a server from before streaming answers with one JSON body", async () => {
   expect(await run()).toEqual({ batches: [[result("a"), result("b")]] });
 });
 
-test("an error status is a refusal with the server's message", async () => {
-  serverAnswers(Response.json({ error: "SPARK-01 already has 4 commands running" }, { status: 429 }));
+test("a line that is not a result is skipped without losing the others", async () => {
+  const text = (value: string) => new TextEncoder().encode(value);
+  const cutLine = lines(result("b")).slice(0, 30);
+  // Garbage between good lines in one chunk, then a last line that was never finished.
+  serverAnswers(streamed([lines(result("a")), text('{"nodeId":"b",\nnull\n{}\n[1]\n\n'), lines(result("c")), cutLine]));
   const { batches, error } = await run();
-  expect(batches).toEqual([]);
-  expect(error).toBeInstanceOf(RefusedError);
-  expect((error as Error).message).toBe("SPARK-01 already has 4 commands running");
+  expect(error).toBeUndefined();
+  expect(batches.flat()).toEqual([result("a"), result("c")]);
+});
+
+test("only a status sent before any command starts counts as a refusal", async () => {
+  for (const status of [400, 401, 403]) {
+    serverAnswers(Response.json({ error: "command required" }, { status }));
+    const { batches, error } = await run();
+    expect(batches).toEqual([]);
+    expect(error).toBeInstanceOf(RefusedError);
+    expect((error as Error).message).toBe("command required");
+    restoreFetch?.();
+  }
+  // A server from before streaming sent 429 after starting the command on the nodes that were free.
+  for (const res of [
+    Response.json({ error: "SPARK-01 already has 4 commands running" }, { status: 429 }),
+    Response.json({ error: "internal error" }, { status: 500 }),
+    new Response("Bad gateway", { status: 502 }),
+  ]) {
+    serverAnswers(res);
+    const { batches, error } = await run();
+    expect(batches).toEqual([]);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(RefusedError);
+    restoreFetch?.();
+  }
+});
+
+test("a server that goes silent without closing the connection is given up on", async () => {
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: () =>
+      new Response(new ReadableStream({ start: (controller) => controller.enqueue(lines(result("a"))) }), {
+        headers: { "Content-Type": EXEC_STREAM_TYPE },
+      }),
+  });
+  const realFetch = globalThis.fetch;
+  const spy = spyOn(globalThis, "fetch").mockImplementation(((url: string, init?: RequestInit) =>
+    realFetch(new URL(url, server.url), init)) as typeof fetch);
+  restoreFetch = () => spy.mockRestore();
+  jest.useFakeTimers();
+  try {
+    const stream = execOnNodes(["a", "b"], "hostname");
+    expect((await stream.next()).value).toEqual([result("a")]);
+    const waiting = stream.next().then(() => undefined, (err: unknown) => err);
+    // As long as a node may take, then past the limit.
+    jest.advanceTimersByTime(35_000);
+    expect(await Promise.race([waiting, Promise.resolve("still waiting")])).toBe("still waiting");
+    jest.advanceTimersByTime(10_000);
+    const error = await waiting;
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(RefusedError);
+    expect((error as Error).message).toBe("the server was silent for 45 s");
+  } finally {
+    jest.useRealTimers();
+    server.stop(true);
+  }
 });
