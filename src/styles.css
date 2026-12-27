@@ -262,11 +262,13 @@ body {
 }
 
 /* Stays below the top bar so an action taken far down a long table still shows its result. */
-.sticky-notice {
+.sticky-notices {
   position: sticky;
   top: 62px;
   z-index: 30;
-  background: linear-gradient(var(--crimson-dim), var(--crimson-dim)), var(--bg-panel);
+  max-height: 40vh;
+  overflow-y: auto;
+  background: var(--bg-panel);
 }
 
 /* Main Workspace */
@@ -1075,6 +1077,13 @@ body {
 .controls > div {
   display: inline-flex;
   gap: 5px;
+}
+
+/* The one container whose action is running stands out from buttons that are only blocked. */
+.controls > [aria-busy="true"] .btn:disabled {
+  border-color: var(--amber);
+  color: var(--amber);
+  opacity: 1;
 }
 
 .data-table .empty {

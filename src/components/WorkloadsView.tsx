@@ -1,12 +1,15 @@
 import { Box, FileText, Network, RotateCw, X } from "lucide-react";
-import { memo, useCallback, useEffect, useRef, useState } from "react";
-import type { ExecResult, NodeId, NodeSnapshot } from "../../shared/types";
-import { api, errorMessage, postJson } from "../api";
+import { memo, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import type { NodeId, NodeSnapshot } from "../../shared/types";
+import { api, errorMessage } from "../api";
+import type { ContainerActions } from "../container-actions";
 import { formatBytes } from "../utils/format";
-import { type ContainerAction, ContainerTable, listedContainers } from "./ContainerTable";
+import { ContainerTable, listedContainers } from "./ContainerTable";
 
 interface WorkloadsViewProps {
   nodes: Record<NodeId, NodeSnapshot>;
+  /** The same object for as long as the tab is shown. */
+  actions: ContainerActions;
 }
 
 interface LogDrawer {
@@ -86,7 +89,10 @@ const NodeActivity = memo(function NodeActivity({ label, accent, topProcesses, p
  * Ticks replace every node object, but a section keeps its identity until the server resends it.
  * Must cover every node field this tab shows.
  */
-export function sameWorkloads(prev: WorkloadsViewProps, next: WorkloadsViewProps): boolean {
+export function sameWorkloads(
+  prev: Pick<WorkloadsViewProps, "nodes">,
+  next: Pick<WorkloadsViewProps, "nodes">
+): boolean {
   const ids = Object.keys(next.nodes);
   return ids.length === Object.keys(prev.nodes).length && ids.every((id) => {
     const a = prev.nodes[id];
@@ -101,11 +107,10 @@ export function sameWorkloads(prev: WorkloadsViewProps, next: WorkloadsViewProps
   });
 }
 
-export const WorkloadsView = memo(function WorkloadsView({ nodes }: WorkloadsViewProps) {
+export const WorkloadsView = memo(function WorkloadsView({ nodes, actions }: WorkloadsViewProps) {
+  const { running, failures } = useSyncExternalStore(actions.subscribe, actions.getState, actions.getState);
   const [filterNode, setFilterNode] = useState<NodeId | null>(null);
   const [onlyRunning, setOnlyRunning] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [actionError, setActionError] = useState<string | null>(null);
   const [logDrawer, setLogDrawer] = useState<LogDrawer | null>(null);
   const drawerRef = useRef<HTMLDivElement | null>(null);
   // Settled once, for the whole fleet: columns must not shift under the pointer later.
@@ -124,23 +129,6 @@ export const WorkloadsView = memo(function WorkloadsView({ nodes }: WorkloadsVie
     const settled = needsLongLayout(fleetNodes);
     if (settled !== undefined) setLong(settled);
   }
-
-  const runAction = useCallback(async (nodeId: NodeId, label: string, name: string, action: ContainerAction) => {
-    setBusy(true);
-    try {
-      const res = await postJson<ExecResult>("/api/containers/action", { nodeId, name, action });
-      // docker reports failures on stdout here (stderr is merged) with a non-zero exit.
-      setActionError(
-        res.exitCode === 0
-          ? null
-          : `docker ${action} ${name} on ${label} failed: ${res.stdout.trim() || `exit ${res.exitCode}`}`
-      );
-    } catch (err) {
-      setActionError(`docker ${action} ${name} on ${label} failed: ${errorMessage(err)}`);
-    } finally {
-      setBusy(false);
-    }
-  }, []);
 
   const openLogs = useCallback(async (nodeId: NodeId, name: string) => {
     const request: LogDrawer = { nodeId, name, logs: "Fetching docker logs over SSH...", loading: true };
@@ -166,12 +154,16 @@ export const WorkloadsView = memo(function WorkloadsView({ nodes }: WorkloadsVie
 
   return (
     <div className="stack">
-      {actionError && (
-        <div className="notice-error sticky-notice" role="alert">
-          <span>{actionError}</span>
-          <button type="button" className="btn btn-sm" onClick={() => setActionError(null)}>
-            <X size={11} /> DISMISS
-          </button>
+      {Object.keys(failures).length > 0 && (
+        <div className="sticky-notices">
+          {Object.entries(failures).map(([key, text]) => (
+            <div key={key} className="notice-error" role="alert">
+              <span>{text}</span>
+              <button type="button" className="btn btn-sm" onClick={() => actions.dismiss(key)}>
+                <X size={11} /> DISMISS
+              </button>
+            </div>
+          ))}
         </div>
       )}
 
@@ -241,9 +233,9 @@ export const WorkloadsView = memo(function WorkloadsView({ nodes }: WorkloadsVie
           onlyRunning={onlyRunning}
           count={rowCount}
           long={long === true}
-          busy={busy}
+          running={running}
           onLogs={openLogs}
-          onAction={runAction}
+          onAction={actions.run}
         />
       </div>
 

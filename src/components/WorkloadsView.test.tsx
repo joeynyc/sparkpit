@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { applyTick } from "../../shared/fleet-state";
 import type { ContainerInfo, FleetStatePayload, FleetTick, NodeSnapshot, NodeUpdate } from "../../shared/types";
+import { ContainerActions } from "../container-actions";
 import { needsLongLayout, sameWorkloads, WorkloadsView } from "./WorkloadsView";
 
 const container = (i: number): ContainerInfo => ({
@@ -41,7 +42,7 @@ test("a change to anything the tab shows renders it again", () => {
 
 test("every row of a Spark is in the page, in either layout", () => {
   for (const [count, long] of [[300, false], [301, true]] as const) {
-    const html = renderToStaticMarkup(<WorkloadsView nodes={fleet(count).nodes} />);
+    const html = renderToStaticMarkup(<WorkloadsView nodes={fleet(count).nodes} actions={new ContainerActions()} />);
     expect(html.match(/>app-\d+</g)).toHaveLength(count);
     expect(html.includes("data-table long")).toBe(long);
   }
@@ -49,7 +50,8 @@ test("every row of a Spark is in the page, in either layout", () => {
 
 test("a small fleet shows all its Sparks at once", () => {
   const node = fleet(3).nodes["spark-1"];
-  const html = renderToStaticMarkup(<WorkloadsView nodes={{ "spark-1": node, "spark-2": { ...node, id: "spark-2" } }} />);
+  const nodes = { "spark-1": node, "spark-2": { ...node, id: "spark-2" } };
+  const html = renderToStaticMarkup(<WorkloadsView nodes={nodes} actions={new ContainerActions()} />);
   expect(html.match(/>app-\d+</g)).toHaveLength(6);
 });
 

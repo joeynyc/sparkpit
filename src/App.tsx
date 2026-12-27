@@ -9,6 +9,7 @@ import { StorageInspector, useStorageScan } from "./components/StorageInspector"
 import { SummaryRibbon } from "./components/SummaryRibbon";
 import { TelemetryChart } from "./components/TelemetryChart";
 import { WorkloadsView } from "./components/WorkloadsView";
+import { ContainerActions } from "./container-actions";
 import { type LinkStatus, useFleet } from "./useFleet";
 import { formatBytes } from "./utils/format";
 
@@ -84,6 +85,7 @@ function FleetDeck({ fleet, status }: { fleet: FleetStatePayload; status: LinkSt
   const [tab, setTab] = useState<TabId>("overview");
   const [terminalNodeId, setTerminalNodeId] = useState<NodeId>();
   const storage = useStorageScan();
+  const [containerActions] = useState(() => new ContainerActions());
 
   const nodes = Object.values(fleet.nodes);
   const online = nodes.filter((node) => node.connected);
@@ -173,7 +175,7 @@ function FleetDeck({ fleet, status }: { fleet: FleetStatePayload; status: LinkSt
           </>
         )}
 
-        {tab === "workloads" && <WorkloadsView nodes={fleet.nodes} />}
+        {tab === "workloads" && <WorkloadsView nodes={fleet.nodes} actions={containerActions} />}
 
         {tab === "telemetry" && (
           <div className="fleet-grid">
