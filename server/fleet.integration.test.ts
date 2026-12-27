@@ -4,7 +4,7 @@
  */
 import { afterEach, expect, test } from "bun:test";
 import { once } from "node:events";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -324,6 +324,72 @@ test(
       return !staleAlert(state) && state;
     });
     expect(recovered.nodes["spark-0"].stale).toEqual({});
+  },
+  TEST_TIMEOUT_MS
+);
+
+test(
+  "a list of containers sent between samples is shown at once, and only on a connected node",
+  async () => {
+    const fleet = await startFleet(1, "ring");
+    const send = (...lines: unknown[]) => {
+      const file = path.join(fleet.stateDir, "lines");
+      writeFileSync(file, lines.map((line) => `${JSON.stringify(line)}\n`).join(""));
+      renameSync(file, path.join(fleet.stateDir, `lines-${fleet.hosts[0]}`));
+    };
+    const list = (state: string) => ({
+      containers: [{ id: "a1", name: "web", image: "nginx", state, status: "", ports: "" }],
+    });
+    const drop = path.join(fleet.stateDir, `drop-${fleet.hosts[0]}`);
+    const frames: Extract<ServerMessage, { type: "tick" }>[] = [];
+    const socket = fleet.telemetry(true);
+    socket.onmessage = (event) => {
+      const frame = JSON.parse(String(event.data)) as ServerMessage;
+      if (frame.type === "tick") frames.push(frame);
+    };
+    const shown = (state: string) =>
+      frames.filter((frame) => frame.payload.nodes["spark-0"]?.containers?.[0]?.state === state);
+
+    try {
+      // From here on the node sends no samples, only this list, over and over.
+      send(list("exited"));
+      await until("the list", async () => shown("exited").length > 0);
+      const before = await fleet.state();
+      // The lines that are not a list change nothing, and the stream goes on.
+      send({}, { containers: null }, { containers: "none" }, list("running"));
+      await until("the next list", async () => shown("running").length > 0);
+      const sent = frames.length;
+      await Bun.sleep(1000); // a real delay: the expectation is that the repeated list sends nothing
+      // One tick at most, for a changed ping time.
+      expect(frames.slice(sent).filter((frame) => frame.payload.nodes["spark-0"]).length).toBeLessThanOrEqual(1);
+      const after = await fleet.state();
+      expect(shown("exited")).toHaveLength(1);
+      expect(shown("running")).toHaveLength(1);
+      expect(shown("running")[0].payload.points["spark-0"]).toEqual([]);
+      expect(after.history).toEqual(before.history);
+      expect(after.nodes["spark-0"]).toMatchObject({ ...list("running"), connected: true });
+
+      // The stream that follows starts with a list, before any sample.
+      send(list("paused"));
+      await until("the list before the drop", async () => shown("paused").length > 0);
+      writeFileSync(drop, "");
+      await until("the node to drop", async () => offlineNodes(await fleet.state()).length > 0);
+      send(list("dead"));
+      rmSync(drop);
+      await Bun.sleep(3500); // longer than the server's 2.5 s until it reconnects
+      const unread = await fleet.state();
+      expect(unread.nodes["spark-0"]).toMatchObject({ ...list("paused"), connected: false });
+      expect(shown("dead")).toEqual([]);
+
+      rmSync(path.join(fleet.stateDir, `lines-${fleet.hosts[0]}`));
+      const back = await until("the first sample", async () => {
+        const state = await fleet.state();
+        return state.nodes["spark-0"].connected && state;
+      });
+      expect(back.nodes["spark-0"].containers.length).toBeGreaterThan(1);
+    } finally {
+      socket.close();
+    }
   },
   TEST_TIMEOUT_MS
 );

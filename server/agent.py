@@ -2,7 +2,8 @@
 
 Streamed to each node over SSH and run by the system python3 (stdlib only, no
 install step). Prints one JSON object per second on stdout, matching the
-NodeTelemetry type in shared/types.ts, and exits when stdout closes.
+NodeTelemetry type in shared/types.ts, and exits when stdout closes. When a
+container starts, stops or is removed, a line with only `containers` follows at once.
 
 Commands run on background threads (see Source), so one that is slow or hung
 delays a sample by GRACE_SEC at most (the first by FIRST_GRACE_SEC).
@@ -13,6 +14,7 @@ import ipaddress
 import json
 import os
 import re
+import select
 import socket
 import subprocess
 import sys
@@ -24,6 +26,7 @@ GRACE_SEC = 0.25  # longest a sample waits for the commands it started
 FIRST_GRACE_SEC = 1.0  # the same for the first sample, which has no earlier values to fall back on
 CMD_TIMEOUT_SEC = 2.5
 SLOW_EVERY = 4  # ticks between docker / ss / ps refreshes
+EVENT_GAP_SEC = 0.25  # least time from one event-driven container list to the next
 TOPOLOGY_EVERY = 15  # ticks between interface re-detection
 SMI_LOOP_MS = 500  # how often an nvidia-smi left running prints a new reading
 SMI_RESTART_SEC = 30  # shortest time between two starts of one
@@ -90,8 +93,9 @@ def stop():
 class Source:
     """A value read on a background thread; keeps the last good one while reads fail or hang."""
 
-    def __init__(self, read, initial, every):
+    def __init__(self, read, initial, every, on_end=lambda: None):
         self.read = read
+        self.on_end = on_end  # called on the read's thread, after success and failure
         # The value and when the read behind it started, or None before the first one. Replaced
         # as a pair, so a value is never seen with another value's age.
         self.result = (initial, None)
@@ -99,16 +103,23 @@ class Source:
         # Beyond the age any run of successful reads can reach (one is two commands at most), so
         # a slow source is never reported on and off, only one whose reads fail.
         self.max_age = 2 * every * INTERVAL_SEC + 4 * CMD_TIMEOUT_SEC
+        self.reading = False
         self.thread = None
 
     def refresh(self, tick):
         """Starts a read if one is due and the previous one has ended. Returns whether it did."""
-        if tick % self.every != 0 or (self.thread and self.thread.is_alive()):
+        return tick % self.every == 0 and self.start()
+
+    def start(self):
+        """Starts a read unless one is running. Returns whether it did."""
+        if self.reading:
             return False
         thread = threading.Thread(target=self._run, daemon=True)
+        self.reading = True
         try:
             thread.start()
         except RuntimeError:
+            self.reading = False
             return False  # the node is out of threads; try again when next due
         self.thread = thread
         return True
@@ -119,6 +130,9 @@ class Source:
             self.result = (self.read(), started)
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
+        finally:
+            self.reading = False
+            self.on_end()
 
 
 def latest(sources):
@@ -608,6 +622,42 @@ def read_containers():
     return rows
 
 
+def subscribe_containers():
+    """A socket that Docker writes to when a container starts, stops or is removed, or None.
+
+    Without one (no Docker, no permission, a remote DOCKER_HOST) the list is still read every
+    SLOW_EVERY ticks. Not a `docker events` child: that costs memory and could outlive the agent.
+    """
+    scheme, _, path = (os.environ.get("DOCKER_HOST") or "unix:///var/run/docker.sock").partition("://")
+    if scheme != "unix":
+        return None
+    events = socket.socket(socket.AF_UNIX)
+    events.setblocking(False)
+    try:
+        events.connect(path)
+        # HTTP/1.0, so events are not chunked and a refusal ends the connection. The filter is
+        # {"event":["start","die","destroy","remove"]}, because health checks cause other events
+        # all day. "remove" is Podman's "destroy".
+        events.sendall(
+            b"GET /events?filters=%7B%22event%22%3A%5B%22start%22%2C%22die%22%2C%22destroy%22%2C%22remove%22%5D%7D"
+            b" HTTP/1.0\r\n"
+            b"Host: docker\r\n\r\n"
+        )
+    except OSError:
+        events.close()
+        return None
+    return events
+
+
+def still_subscribed(events):
+    """Discards what Docker sent. False if it refused the subscription or ended it."""
+    try:
+        data = events.recv(65536)
+    except OSError:
+        return False
+    return data != b"" and (b" 200 " in data[:16] or not data.startswith(b"HTTP/"))
+
+
 def read_top_processes():
     out = run_cmd(["ps", "-eo", "pid,pcpu,rss,comm,args", "--sort=-rss", "--no-headers"])
     rows = []
@@ -646,6 +696,11 @@ def read_listening_ports():
 # --- Main loop -------------------------------------------------------------
 
 
+def send(message):
+    sys.stdout.write(json.dumps(message, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
 def main():
     hostname = socket.gethostname()
     root_device, root_stat_name = detect_root_disk()
@@ -653,22 +708,30 @@ def main():
     prev_net = {}
     prev_sectors = None
     prev_ts = None
+    list_ended, wake = os.pipe()  # ends the wait for the next sample when a container list is in
     sources = {
         "gpu": Source(read_gpu, (NO_GPU, 0), 1),
         "tLimit": Source(read_t_limit, None, TOPOLOGY_EVERY),
         "interfaces": Source(classify_interfaces, ([], {}), TOPOLOGY_EVERY),
-        "containers": Source(read_containers, [], SLOW_EVERY),
+        "containers": Source(read_containers, [], SLOW_EVERY, lambda: os.write(wake, b".")),
         "ports": Source(read_listening_ports, [], SLOW_EVERY),
         "topProcesses": Source(read_top_processes, [], SLOW_EVERY),
     }
+    containers = sources["containers"]
+    events = None
+    changed = False  # a container changed since the last list was started
+    next_list = 0.0
     tick = 0
 
     while True:
         tick_start = time.monotonic()
         deadline = tick_start + (GRACE_SEC if tick else FIRST_GRACE_SEC)
+        if events is None and tick % SLOW_EVERY == 0:
+            events = subscribe_containers()
         started = [source for source in sources.values() if source.refresh(tick)]
         for source in started:
             source.thread.join(max(0.0, deadline - time.monotonic()))
+        sent = containers.result
         values, stale = latest(sources)
 
         now = time.monotonic()
@@ -704,10 +767,27 @@ def main():
             payload["stale"] = stale
         prev_cpu = cpu_times
 
-        sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
-        sys.stdout.flush()
+        send(payload)
         tick += 1
-        time.sleep(max(0.1, INTERVAL_SEC - (time.monotonic() - tick_start)))
+        next_tick = max(time.monotonic() + 0.1, tick_start + INTERVAL_SEC)
+        while (now := time.monotonic()) < next_tick:
+            if containers.result is not sent:
+                sent = containers.result
+                send({"containers": sent[0]})
+            if changed and now >= next_list and containers.start():
+                changed = False
+                next_list = now + EVENT_GAP_SEC
+            # Once a list is needed, further events add nothing: they stay in the socket until it starts.
+            watched = [list_ended] if changed or events is None else [list_ended, events]
+            wake_at = min(next_tick, next_list) if changed and now < next_list else next_tick
+            ready = select.select(watched, [], [], wake_at - now)[0]
+            if list_ended in ready:
+                os.read(list_ended, 64)
+            if events in ready:
+                changed = still_subscribed(events)
+                if not changed:
+                    events.close()
+                    events = None
 
 
 if __name__ == "__main__":

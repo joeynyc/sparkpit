@@ -4,6 +4,7 @@ import { HISTORY_LIMIT, hasReading } from "../shared/fleet-state";
 import type {
   AgentSource,
   AlertItem,
+  ContainerInfo,
   ExecResult,
   FabricProbeResult,
   FleetStatePayload,
@@ -268,15 +269,27 @@ export class FleetCollector {
         newline = buffer.indexOf("\n");
         // Login banners and shell noise can precede the agent's JSON lines.
         if (!line.startsWith("{")) continue;
-        let telemetry: NodeTelemetry;
+        let telemetry: NodeTelemetry | Pick<NodeTelemetry, "containers">;
         try {
-          telemetry = JSON.parse(line) as NodeTelemetry;
+          telemetry = JSON.parse(line) as NodeTelemetry | Pick<NodeTelemetry, "containers">;
         } catch {
           continue; // a line cut short by a dropped connection
         }
-        this.ingest(id, telemetry);
+        if ("cpu" in telemetry) this.ingest(id, telemetry);
+        else this.updateContainers(id, telemetry.containers);
       }
     }
+  }
+
+  /** Shows a container change at once. The agent sends it in order with its samples, so it is never older. */
+  private updateContainers(id: NodeId, containers: ContainerInfo[]): void {
+    const node = this.nodes[id];
+    const json = JSON.stringify(containers);
+    if (!node.connected || !Array.isArray(containers) || json === this.slowJson[id].containers) return;
+    node.containers = containers;
+    this.slowJson[id].containers = json;
+    this.dirtyNodes.add(id);
+    this.flush();
   }
 
   private ingest(id: NodeId, telemetry: NodeTelemetry): void {
