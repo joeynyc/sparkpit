@@ -10,6 +10,8 @@ const SLOW_RETRY_MS = 1000;
 const HIDDEN_RETRY_MS = 10_000;
 /** A dead tunnel can accept a request and never answer it. */
 const CHECK_LIMIT_MS = 5000;
+/** The same can happen to a socket that is still opening. */
+const OPEN_LIMIT_MS = 10_000;
 /** Telemetry arrives about once a second. The margin is for a slow link that takes seconds over one large message. */
 const SILENCE_LIMIT_MS = 30_000;
 /** The first message holds the whole fleet and its history, so it may take longer still. */
@@ -21,10 +23,11 @@ export function openFleetLink(
   onMessage: (msg: ServerMessage) => void
 ): () => void {
   let ws: WebSocket | undefined;
-  /** The current step's only timer: next check, unanswered check, or silent socket. */
+  /** The current step's only timer: next check, unanswered check, or socket that is stuck or silent. */
   let timer: ReturnType<typeof setTimeout> | undefined;
   let request: AbortController | undefined;
-  let downSince = Date.now();
+  /** On the monotonic clock: a corrected system time must not change the pace. */
+  let downSince = performance.now();
 
   const connect = () => {
     const socket = new WebSocket(`ws://${window.location.host}/ws/telemetry?sparse=1`);
@@ -32,9 +35,13 @@ export function openFleetLink(
     let live = false;
     const lost = () => {
       closeSocket();
-      if (live) downSince = Date.now();
+      if (live) downSince = performance.now();
       onStatus("reconnecting");
       checkLater();
+    };
+    socket.onopen = () => {
+      clearTimeout(timer);
+      timer = setTimeout(lost, SNAPSHOT_LIMIT_MS);
     };
     socket.onmessage = (ev) => {
       clearTimeout(timer);
@@ -48,12 +55,13 @@ export function openFleetLink(
       }
     };
     socket.onclose = lost;
-    timer = setTimeout(lost, SNAPSHOT_LIMIT_MS);
+    timer = setTimeout(lost, OPEN_LIMIT_MS);
   };
 
   /** Detaches first: a dead connection can take seconds to report that it closed. */
   const closeSocket = () => {
     if (!ws) return;
+    ws.onopen = null;
     ws.onmessage = null;
     ws.onclose = null;
     ws.close();
@@ -79,7 +87,7 @@ export function openFleetLink(
   const checkLater = () => {
     const slow = document.hidden ? HIDDEN_RETRY_MS : SLOW_RETRY_MS;
     clearTimeout(timer);
-    timer = setTimeout(check, Date.now() - downSince < QUICK_RETRY_FOR_MS ? RETRY_MS : slow);
+    timer = setTimeout(check, performance.now() - downSince < QUICK_RETRY_FOR_MS ? RETRY_MS : slow);
   };
 
   const checkNow = () => {

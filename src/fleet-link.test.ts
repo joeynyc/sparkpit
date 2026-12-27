@@ -1,7 +1,8 @@
-import { afterEach, beforeEach, expect, jest, test } from "bun:test";
+import { afterEach, beforeEach, expect, jest, spyOn, test } from "bun:test";
 import { type LinkStatus, openFleetLink } from "./fleet-link";
 
 class FakeSocket {
+  onopen: (() => void) | null = null;
   onmessage: ((ev: { data: string }) => void) | null = null;
   onclose: (() => void) | null = null;
   closed = false;
@@ -130,6 +131,18 @@ test("checks slow down in a long outage, and further while the tab is hidden", a
   expect(checks).toBe(before + 1);
 });
 
+test("setting the system clock back does not bring the quick pace back", async () => {
+  goLive();
+  sockets[0].onclose?.();
+  await pass(61_000);
+  const clock = spyOn(Date, "now").mockReturnValue(0);
+  try {
+    expect(await checksDuring(10_000)).toBeLessThanOrEqual(10);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 test.each(["visibilitychange", "online"])("%s checks at once, without waiting for a hanging check", async (event) => {
   goLive();
   sockets[0].onclose?.();
@@ -203,7 +216,17 @@ test("a socket that falls silent is replaced, and its late messages are ignored"
   expect(statuses.at(-1)).toBe("reconnecting");
 });
 
+test("a socket that never opens is given up and replaced", async () => {
+  server = 200;
+  await pass(11_000);
+  expect(sockets[0].closed).toBe(true);
+  expect(sockets).toHaveLength(2);
+  goLive();
+  expect(statuses.at(-1)).toBe("live");
+});
+
 test("a slow first snapshot is not cut off by the silence limit", async () => {
+  sockets[0].onopen?.();
   await pass(60_000);
   expect(sockets[0].closed).toBe(false);
   goLive();
