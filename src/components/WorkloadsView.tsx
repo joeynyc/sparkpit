@@ -1,5 +1,6 @@
 import { Box, FileText, Network, Play, RotateCw, Square, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { hasReading } from "../../shared/fleet-state";
 import type { ExecResult, NodeId, NodeSnapshot } from "../../shared/types";
 import { api, errorMessage, postJson } from "../api";
 import { formatBytes } from "../utils/format";
@@ -225,7 +226,9 @@ export function WorkloadsView({ nodes }: WorkloadsViewProps) {
               {rows.length === 0 && (
                 <tr>
                   <td colSpan={7} className="empty">
-                    No containers match the current filter.
+                    {visibleNodes.some((node) => node.connected && !hasReading(node, "containers"))
+                      ? "Containers not read yet."
+                      : "No containers match the current filter."}
                   </td>
                 </tr>
               )}
@@ -243,7 +246,7 @@ export function WorkloadsView({ nodes }: WorkloadsViewProps) {
                   <Network size={14} color={n.accent} />
                   {n.label} · TOP MEMORY PROCESSES & PORTS
                 </div>
-                <span className="mono panel-note">{n.ports.length} TCP LISTENERS</span>
+                <span className="mono panel-note">{hasReading(n, "ports") ? n.ports.length : "--"} TCP LISTENERS</span>
               </div>
               <div className="table-scroll">
                 <table className="data-table">

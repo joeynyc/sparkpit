@@ -53,6 +53,7 @@ def to_float(text):
 
 
 running = set()  # commands in flight, killed when the agent exits
+stopping = threading.Event()
 
 
 def run_cmd(cmd):
@@ -65,10 +66,24 @@ def run_cmd(cmd):
     with proc:
         running.add(proc)
         try:
+            # Checked after the add: either this sees the flag or stop() sees the command.
+            if stopping.is_set():
+                raise subprocess.SubprocessError("the agent is exiting")
             return proc.communicate(timeout=CMD_TIMEOUT_SEC)[0].strip()
         finally:
             proc.kill()  # does nothing once the command has ended
             running.discard(proc)
+
+
+def stop():
+    """Ends every command, including one a background thread is only just starting."""
+    stopping.set()
+    for proc in list(running):
+        proc.kill()
+    deadline = time.monotonic() + GRACE_SEC
+    for thread in threading.enumerate():
+        if thread.daemon:
+            thread.join(max(0.0, deadline - time.monotonic()))
 
 
 class Source:
@@ -76,11 +91,13 @@ class Source:
 
     def __init__(self, read, initial, every):
         self.read = read
-        self.value = initial
+        # The value and when the read behind it started, or None before the first one. Replaced
+        # as a pair, so a value is never seen with another value's age.
+        self.result = (initial, None)
         self.every = every  # ticks between reads
-        # One failed or timed-out read is tolerated before the value counts as stale.
-        self.max_age = 2 * every * INTERVAL_SEC + CMD_TIMEOUT_SEC
-        self.read_at = None  # when the read that produced `value` started
+        # Beyond the age any run of successful reads can reach (one is two commands at most), so
+        # a slow source is never reported on and off, only one whose reads fail.
+        self.max_age = 2 * every * INTERVAL_SEC + 4 * CMD_TIMEOUT_SEC
         self.thread = None
 
     def refresh(self, tick):
@@ -98,23 +115,22 @@ class Source:
     def _run(self):
         started = time.monotonic()
         try:
-            self.value = self.read()
+            self.result = (self.read(), started)
         except (OSError, ValueError, subprocess.SubprocessError):
-            return
-        self.read_at = started
+            pass
 
 
-def stale_sources(sources):
-    """{name: age in seconds, or None if never read} for the values that are not current."""
+def latest(sources):
+    """Returns ({name: value}, {name: age in seconds, or None if never read} of those not current)."""
     now = time.monotonic()
-    stale = {}
+    values, stale = {}, {}
     for name, source in sources.items():
-        read_at = source.read_at
+        values[name], read_at = source.result
         if read_at is None:
             stale[name] = None
         elif now - read_at > source.max_age:
             stale[name] = round(now - read_at)
-    return stale
+    return values, stale
 
 
 # --- CPU -------------------------------------------------------------------
@@ -217,6 +233,8 @@ class SmiLoop:
             [*self.cmd, "-lms", str(SMI_LOOP_MS)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
         )
         running.add(self.proc)
+        if stopping.is_set():  # after the add, as in run_cmd
+            self.proc.kill()
         os.set_blocking(self.proc.stdout.fileno(), False)
         self.partial = b""
         self.printed_at = time.monotonic()
@@ -300,6 +318,7 @@ def read_gpu():
 
 
 def read_hwmon(gpu_temp):
+    """Returns (thermals, fans). The GPU is left out when its temperature is None."""
     fans, soc, nic, nvme, wifi = [], [], [], [], []
     for path in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
         name = read_file(f"{path}/name")
@@ -319,7 +338,7 @@ def read_hwmon(gpu_temp):
         elif "phy" in name:
             wifi.append(temp)
 
-    sensors = [("GPU Die", gpu_temp)]
+    sensors = [("GPU Die", gpu_temp)] if gpu_temp is not None else []
     if soc:
         sensors += [("SoC Peak", max(soc)), ("SoC Avg", sum(soc) / len(soc))]
     if nic:
@@ -572,19 +591,19 @@ def main():
         started = [source for source in sources.values() if source.refresh(tick)]
         for source in started:
             source.thread.join(max(0.0, tick_start + GRACE_SEC - time.monotonic()))
-        # Before the values: a read ending in between must not pass off the old value as current.
-        stale = stale_sources(sources)
+        values, stale = latest(sources)
 
         now = time.monotonic()
         elapsed = now - prev_ts if prev_ts else 0.0
         prev_ts = now
 
         cpu_times = read_cpu_times()
-        gpu, gpu_allocated = sources["gpu"].value
-        roles, addrs = sources["interfaces"].value
+        gpu, gpu_allocated = values["gpu"]
+        gpu_unread = "gpu" in stale and stale["gpu"] is None
+        roles, addrs = values["interfaces"]
         memory = read_memory()
         memory["gpuAllocatedBytes"] = gpu_allocated
-        thermals, fans = read_hwmon(gpu["tempC"])
+        thermals, fans = read_hwmon(None if gpu_unread else gpu["tempC"])
         disk, prev_sectors = read_disk(root_device, root_stat_name, prev_sectors, elapsed)
         load = (read_file("/proc/loadavg", "0 0 0").split() + ["0", "0", "0"])[:3]
 
@@ -594,14 +613,14 @@ def main():
             "loadAvg": [to_float(x) for x in load],
             "cpu": cpu_usage(prev_cpu, cpu_times),
             "memory": memory,
-            "gpu": {**gpu, "tLimitMarginC": sources["tLimit"].value},
+            "gpu": {**gpu, "tLimitMarginC": values["tLimit"]},
             "thermals": thermals,
             "fansRpm": fans,
             "disk": disk,
             "interfaces": read_interfaces(roles, addrs, prev_net, elapsed),
-            "containers": sources["containers"].value,
-            "topProcesses": sources["topProcesses"].value,
-            "ports": sources["ports"].value,
+            "containers": values["containers"],
+            "topProcesses": values["topProcesses"],
+            "ports": values["ports"],
         }
         if stale:
             payload["stale"] = stale
@@ -620,5 +639,4 @@ if __name__ == "__main__":
         # The control plane disconnected; nothing left to report to.
         pass
     finally:
-        for proc in list(running):
-            proc.kill()
+        stop()

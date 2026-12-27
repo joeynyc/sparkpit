@@ -1,6 +1,7 @@
 import { Activity, Box, Laptop, LayoutDashboard, type LucideIcon, Terminal } from "lucide-react";
 import { lazy, type ReactNode, Suspense, useState } from "react";
 import { fabricLinks } from "../shared/fabric-links";
+import { hasReading } from "../shared/fleet-state";
 import type { FleetStatePayload, HistoryPoint, NodeId } from "../shared/types";
 import { AlertStrip } from "./components/AlertStrip";
 import { FabricBridge } from "./components/FabricBridge";
@@ -119,7 +120,7 @@ function FleetDeck({ fleet, status }: { fleet: FleetStatePayload; status: LinkSt
               }}
             >
               <Icon size={13} /> {label}
-              {id === "workloads" && <span className="nav-badge">{hasData ? runningContainers : "—"}</span>}
+              {id === "workloads" && <span className="nav-badge">{online.some((node) => hasReading(node, "containers")) ? runningContainers : "—"}</span>}
             </button>
           ))}
         </nav>

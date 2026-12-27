@@ -1,4 +1,5 @@
 import { Cpu, Fan, HardDrive, MemoryStick, Terminal, Thermometer } from "lucide-react";
+import { hasReading } from "../../shared/fleet-state";
 import type { HistoryPoint, NodeSnapshot } from "../../shared/types";
 import { diskColor, formatBps, formatBytes, formatDiskBps, formatUptime, tempColor } from "../utils/format";
 import { Sparkline } from "./Sparkline";
@@ -54,6 +55,7 @@ export function NodeCard({ node, history, onOpenTerminal, onInspectStorage }: No
 
 function GpuLoad({ node, history }: Pick<NodeCardProps, "node" | "history">) {
   const { gpu } = node;
+  const known = hasReading(node, "gpu");
   return (
     <div className="telemetry-box">
       <div className="telemetry-box-head">
@@ -61,15 +63,19 @@ function GpuLoad({ node, history }: Pick<NodeCardProps, "node" | "history">) {
         <span className="mono text-sm muted">{gpu.pstate} · DRV {gpu.driver || "--"}</span>
       </div>
       <div className="readout-row">
-        <span className="big-readout" style={{ color: node.accent }}>{gpu.utilPct.toFixed(0)}%</span>
-        <span className="mono gpu-clock">{gpu.clockGrMhz.toFixed(0)} MHz</span>
-        <span className="mono gpu-temp" style={{ color: tempColor(gpu.tempC) }}>{gpu.tempC.toFixed(0)}°C</span>
+        <span className="big-readout" style={{ color: node.accent }}>{known ? `${gpu.utilPct.toFixed(0)}%` : "--"}</span>
+        {known && (
+          <>
+            <span className="mono gpu-clock">{gpu.clockGrMhz.toFixed(0)} MHz</span>
+            <span className="mono gpu-temp" style={{ color: tempColor(gpu.tempC) }}>{gpu.tempC.toFixed(0)}°C</span>
+          </>
+        )}
       </div>
       <Sparkline values={history.flatMap((h) => (h.gpuMissing ? [] : [h.gpuUtil]))} max={100} color={node.accent} height={54} unit="%" />
       <div className="sub-stats-row">
         <div>
           <div className="mini-stat-label">GPU ALLOC</div>
-          <div className="mini-stat-val">{formatBytes(node.memory.gpuAllocatedBytes, 1)}</div>
+          <div className="mini-stat-val">{known ? formatBytes(node.memory.gpuAllocatedBytes, 1) : "--"}</div>
         </div>
         <div>
           <div className="mini-stat-label">T.LIMIT MARGIN</div>
@@ -77,7 +83,7 @@ function GpuLoad({ node, history }: Pick<NodeCardProps, "node" | "history">) {
         </div>
         <div>
           <div className="mini-stat-label">COMPUTE PIDs</div>
-          <div className="mini-stat-val">{gpu.processes.length}</div>
+          <div className="mini-stat-val">{known ? gpu.processes.length : "--"}</div>
         </div>
       </div>
     </div>
@@ -93,7 +99,7 @@ function GpuPower({ node, history }: Pick<NodeCardProps, "node" | "history">) {
       </div>
       <div className="readout-row">
         <span className="big-readout amber">
-          {node.gpu.powerW.toFixed(1)}
+          {hasReading(node, "gpu") ? node.gpu.powerW.toFixed(1) : "--"}
           <span className="readout-unit">W</span>
         </span>
       </div>
@@ -118,6 +124,8 @@ function GpuPower({ node, history }: Pick<NodeCardProps, "node" | "history">) {
 
 function UnifiedMemory({ node }: { node: NodeSnapshot }) {
   const { totalBytes, usedBytes, availableBytes, cachedBytes, swapUsedBytes, gpuAllocatedBytes } = node.memory;
+  // Without a GPU reading the memory in use cannot be split between the GPU and the host.
+  const known = hasReading(node, "gpu");
   const total = Math.max(1, totalBytes);
   const hostBytes = Math.max(0, usedBytes - gpuAllocatedBytes);
   const gpuPct = Math.min(100, (gpuAllocatedBytes / total) * 100);
@@ -143,7 +151,7 @@ function UnifiedMemory({ node }: { node: NodeSnapshot }) {
         <div
           className="seg-bar-fill"
           style={{ width: `${hostPct}%`, background: "#f59e0b" }}
-          title={`Host/Processes: ${formatBytes(hostBytes)}`}
+          title={`${known ? "Host/Processes" : "In use"}: ${formatBytes(hostBytes)}`}
         />
         <div
           className="seg-bar-fill"
@@ -155,11 +163,11 @@ function UnifiedMemory({ node }: { node: NodeSnapshot }) {
       <div className="legend-row">
         <span>
           <i className="legend-dot" style={{ background: node.accent }} />
-          GPU Compute {formatBytes(gpuAllocatedBytes, 1)}
+          GPU Compute {known ? formatBytes(gpuAllocatedBytes, 1) : "--"}
         </span>
         <span>
           <i className="legend-dot" style={{ background: "#f59e0b" }} />
-          Host Active {formatBytes(hostBytes, 1)}
+          Host Active {known ? formatBytes(hostBytes, 1) : "--"}
         </span>
         <span>
           <i className="legend-dot" style={{ background: "rgba(148,163,184,0.45)" }} />
