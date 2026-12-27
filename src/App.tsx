@@ -10,7 +10,8 @@ import { StorageInspector, useStorageScan } from "./components/StorageInspector"
 import { SummaryRibbon } from "./components/SummaryRibbon";
 import { TelemetryChart } from "./components/TelemetryChart";
 import { WorkloadsView } from "./components/WorkloadsView";
-import { type LinkStatus, useFleet } from "./useFleet";
+import type { LinkStatus } from "./fleet-link";
+import { useFleet } from "./useFleet";
 import { formatBytes } from "./utils/format";
 
 // xterm.js is most of the bundle; fetch it only when the terminal tab opens.
@@ -67,7 +68,7 @@ export function App() {
     return (
       <Splash title="SPARKPIT // LOCKED">
         This browser is not authorized. Open the access link printed in the terminal where the
-        SparkPit server is running, then reload.
+        SparkPit server is running. This page then unlocks by itself.
       </Splash>
     );
   }
