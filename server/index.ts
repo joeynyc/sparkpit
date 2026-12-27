@@ -531,6 +531,10 @@ const server = Bun.serve<WsData>({
   },
 });
 
+// Before 1.4, Bun ran its garbage collector several times a second in a nearly idle server.
+if (Bun.semver.order(Bun.version, "1.4.0") < 0) {
+  console.log(`You have Bun ${Bun.version}. Bun 1.4 or newer lowers SparkPit's background CPU use.`);
+}
 console.log(`SparkPit Control Plane listening on http://127.0.0.1:${server.port}`);
 console.log("Open this link once to authorize your browser:");
 console.log(`  http://127.0.0.1:${server.port}/auth?token=${policy.token}`);
