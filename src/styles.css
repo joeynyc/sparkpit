@@ -666,9 +666,9 @@ body {
   color: var(--fg-secondary);
 }
 
+/* Bars snap to each value: sliding them would lay the page out on every frame between updates. */
 .seg-bar-fill {
   height: 100%;
-  transition: width 350ms ease;
 }
 
 .legend-row {
@@ -716,7 +716,6 @@ body {
 
 .core-bar-fill {
   width: 100%;
-  transition: height 300ms ease;
 }
 
 .core-id {
@@ -852,10 +851,13 @@ body {
   overflow: hidden;
 }
 
-/* Dashes run from the first end's accent to the second's; still and dim until traffic flows. */
+/*
+ * Dashes run from the first end's accent to the second's; still and dim until traffic flows.
+ * One period hangs off the left edge so the lane can move by transform, which needs no repaint.
+ */
 .lane-flow {
   position: absolute;
-  inset: 0;
+  inset: 0 0 0 -84px;
   opacity: 0.22;
   background: repeating-linear-gradient(
     90deg,
@@ -875,8 +877,8 @@ body {
 }
 
 @keyframes flowRight {
-  from { background-position: 0 0; }
-  to { background-position: 84px 0; }
+  from { transform: translateX(0); }
+  to { transform: translateX(84px); }
 }
 
 .lane-ends {
