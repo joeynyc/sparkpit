@@ -354,28 +354,23 @@ function unwrap(remote: string): string {
   return quoted === undefined ? remote : quoted.replaceAll(`'\\''`, "'");
 }
 
-/** Answers the server's probe: `echo '===n==='; ... ping -I <source> -c <count> ... <target>` per path. */
+/** Answers the server's probe: one `probe <path> <source> <target> &` per packet. */
 function pingSections(cmd: string): string | null {
-  const sections = [...cmd.matchAll(/===([\w-]+)===(.*?)(?====|$)/gs)].filter(([, , body]) => /\bping\b/.test(body));
-  if (!sections.length) return null;
-  return sections
-    .map(([, tag, body]) => {
-      const [source, target = source] = body.match(/\d+\.\d+\.\d+\.\d+/g) ?? ["0.0.0.0"];
-      const count = Math.max(1, Number(/-c (\d+)/.exec(body)?.[1] ?? 4));
+  const packets = [...cmd.matchAll(/\bprobe (\d+) ([\d.]+) ([\d.]+) &/g)];
+  if (!packets.length) return null;
+  return packets
+    .map(([, path, source, target]) => {
       // Fabric links are direct cables; the LAN path crosses a switch.
       const typical = target.startsWith("192.168.") ? 0.11 : 0.38;
-      const times = Array.from({ length: count }, () => typical * (0.85 + 0.4 * Math.random()));
-      const avg = times.reduce((sum, ms) => sum + ms, 0) / count;
-      const mdev = Math.sqrt(times.reduce((sum, ms) => sum + (ms - avg) ** 2, 0) / count);
-      const rtt = [Math.min(...times), avg, Math.max(...times), mdev].map((ms) => ms.toFixed(3)).join("/");
+      const ms = (typical * (0.85 + 0.4 * Math.random())).toFixed(3);
       return [
-        `===${tag}===`,
+        `===${path}===`,
         `PING ${target} (${target}) from ${source} : 56(84) bytes of data.`,
-        ...times.map((ms, i) => `64 bytes from ${target}: icmp_seq=${i + 1} ttl=64 time=${ms.toFixed(3)} ms`),
+        `64 bytes from ${target}: icmp_seq=1 ttl=64 time=${ms} ms`,
         "",
         `--- ${target} ping statistics ---`,
-        `${count} packets transmitted, ${count} received, 0% packet loss, time ${(count - 1) * 200 + 2}ms`,
-        `rtt min/avg/max/mdev = ${rtt} ms`,
+        "1 packets transmitted, 1 received, 0% packet loss, time 0ms",
+        `rtt min/avg/max/mdev = ${ms}/${ms}/${ms}/0.000 ms`,
       ].join("\n");
     })
     .join("\n");
