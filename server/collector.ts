@@ -174,10 +174,11 @@ export class FleetCollector {
   private streamStartedAt = perNode(() => 0);
   private lastSampleAt = perNode(() => 0);
   /**
-   * Ticks since each open stream last sent anything. Ticks and not time, because they stop while
-   * this computer sleeps or the server is blocked, when the node is not the silent one.
+   * Ticks since each node's stream last sent anything, or null while none is open. Ticks and not
+   * time, because they stop while this computer sleeps or the server is blocked, when the node is
+   * not the silent one.
    */
-  private silentTicks = new Map<NodeId, number>();
+  private silentTicks = perNode<number | null>(() => null);
   /** Commands wait on these after a sleep; see COMMAND_HOLD_MS. */
   private holds = new Map<NodeId, { promise: Promise<void>; resolve: () => void }>();
   private lastCheckAt = Date.now();
@@ -291,9 +292,11 @@ export class FleetCollector {
    * next reading brings the node back, and a restart would add one more stuck agent each time.
    */
   private checkForSilence(): void {
-    for (const [id, before] of this.silentTicks) {
+    for (const id of NODE_IDS) {
+      const before = this.silentTicks[id];
+      if (before === null) continue;
       const ticks = before + 1;
-      this.silentTicks.set(id, ticks);
+      this.silentTicks[id] = ticks;
       if (ticks * TICK_MS !== SILENCE_LIMIT_MS) continue;
       const seconds = SILENCE_LIMIT_MS / 1000;
       this.markOffline(
@@ -307,7 +310,7 @@ export class FleetCollector {
 
   private async replaceStream(id: NodeId): Promise<void> {
     this.streamRuns[id]++;
-    this.silentTicks.delete(id);
+    this.silentTicks[id] = null;
     this.markOffline(id, "Connection reset after a pause or clock change. Reconnecting...");
     // SIGKILL, as in runSsh.
     this.streams.get(id)?.kill("SIGKILL");
@@ -358,7 +361,7 @@ export class FleetCollector {
         stderr: "pipe",
       });
       this.streams.set(id, proc);
-      this.silentTicks.set(id, 0);
+      this.silentTicks[id] = 0;
 
       const [unreadable, stderr, exitCode] = await Promise.all([
         this.consumeTelemetry(id, proc.stdout).catch((err: Error) => {
@@ -370,7 +373,7 @@ export class FleetCollector {
         proc.exited,
       ]);
       if (this.stopped || run !== this.streamRuns[id]) return;
-      this.silentTicks.delete(id);
+      this.silentTicks[id] = null;
 
       // Something else on the node may be writing to the same stdout. That breaks a compressed
       // stream but not plain lines, so the next connection uses those.
@@ -395,7 +398,7 @@ export class FleetCollector {
       this.checkForSleep();
       if (run !== this.streamRuns[id]) return; // read before the sleep, so no longer true
       // Any data counts, not only a whole sample: a large one can take long on a slow link.
-      this.silentTicks.set(id, 0);
+      this.silentTicks[id] = 0;
       for (const line of lines) {
         if (line === MARKER_LINE) {
           compressed = true;
