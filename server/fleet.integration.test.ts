@@ -629,7 +629,7 @@ test(
 test(
   "a list sent between samples clears the containers' unread mark, even if the list looks the same",
   async () => {
-    const fleet = await startFleet(1, "ring", 200, { gpu: null, containers: null });
+    const fleet = await startFleet(1, "ring", 200, { stale: { gpu: null, containers: null } });
     const unread = await fleet.state();
     expect(unread.nodes["spark-0"].stale).toEqual({ gpu: null, containers: null });
 
