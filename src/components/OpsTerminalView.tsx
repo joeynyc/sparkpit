@@ -5,6 +5,7 @@ import { Play, Radio, RotateCw, Terminal as TermIcon, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ExecResult, NodeId, NodeSnapshot } from "../../shared/types";
 import { errorMessage, postJson } from "../api";
+import { HeldOutput } from "../utils/held-output";
 import { arrive, firstPanes, togglePane } from "../utils/panes";
 
 type TerminalFrame = { type: "output"; data: string } | { type: "exit"; code: number };
@@ -19,11 +20,13 @@ interface SshTerminalPaneProps {
 
 function SshTerminalPane({ node, visible, requested, onSocketChange, onClose }: SshTerminalPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const outputRef = useRef<HeldOutput | null>(null);
   const [status, setStatus] = useState<"connecting" | "live" | "closed">("connecting");
   const [session, setSession] = useState(0);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: only coming back to the view replaces an ended shell
   useEffect(() => {
+    outputRef.current?.setVisible(visible);
     if (visible && status === "closed") setSession((s) => s + 1);
   }, [visible]);
 
@@ -56,6 +59,8 @@ function SshTerminalPane({ node, visible, requested, onSocketChange, onClose }: 
     term.open(el);
     fit.fit();
     if (session > 0) term.writeln("\x1b[33m[Previous SSH session ended. This is a new one.]\x1b[0m");
+    const output = new HeldOutput((text) => term.write(text));
+    outputRef.current = output;
 
     const ws = new WebSocket(`ws://${window.location.host}/ws/terminal?node=${encodeURIComponent(node.id)}`);
     setStatus("connecting");
@@ -75,8 +80,9 @@ function SshTerminalPane({ node, visible, requested, onSocketChange, onClose }: 
     ws.onmessage = (ev) => {
       const frame = JSON.parse(ev.data) as TerminalFrame;
       if (frame.type === "output") {
-        term.write(frame.data);
+        output.add(frame.data);
       } else {
+        output.flush();
         term.writeln(`\r\n\x1b[31m[SSH session exited with code ${frame.code}]\x1b[0m`);
         setStatus("closed");
         onSocketChange(node.id, undefined);
@@ -85,6 +91,7 @@ function SshTerminalPane({ node, visible, requested, onSocketChange, onClose }: 
     ws.onclose = (ev) => {
       setStatus("closed");
       onSocketChange(node.id, undefined);
+      output.flush();
       if (!ev.wasClean) term.writeln("\r\n\x1b[31m[Terminal connection lost or refused]\x1b[0m");
     };
 
@@ -102,6 +109,7 @@ function SshTerminalPane({ node, visible, requested, onSocketChange, onClose }: 
       ws.onclose = null;
       onSocketChange(node.id, undefined);
       ws.close();
+      output.discard();
       term.dispose();
     };
   }, [node.id, node.accent, onSocketChange, session]);
