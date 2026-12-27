@@ -15,6 +15,11 @@ import subprocess
 import sys
 import time
 
+try:
+    import zlib
+except ImportError:
+    zlib = None  # a Python built without it sends plain lines
+
 INTERVAL_SEC = 1.0
 SLOW_EVERY = 4  # ticks between docker / ss / ps refreshes
 TOPOLOGY_EVERY = 15  # ticks between interface re-detection
@@ -430,7 +435,23 @@ def read_listening_ports():
 # --- Main loop -------------------------------------------------------------
 
 
+# The server asks for "deflate": one zlib stream of the lines. Run by hand, the agent prints them plain.
+deflate = zlib.compressobj() if zlib and "deflate" in sys.argv[1:] else None
+
+
+def send(message):
+    data = (json.dumps(message, separators=(",", ":")) + "\n").encode()
+    if deflate:
+        # Each line is matched against earlier ones. The sync flush lets the server read this one now.
+        data = deflate.compress(data) + deflate.flush(zlib.Z_SYNC_FLUSH)
+    sys.stdout.buffer.write(data)
+    sys.stdout.flush()
+
+
 def main():
+    if deflate:
+        # Tells the server where compression starts (agent-stream.ts); ends any unfinished banner line.
+        sys.stdout.buffer.write(b"\n\0deflate\n")
     hostname = socket.gethostname()
     root_device, root_stat_name = detect_root_disk()
     prev_cpu = {}
@@ -480,8 +501,7 @@ def main():
         }
         prev_cpu = cpu_times
 
-        sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
-        sys.stdout.flush()
+        send(payload)
         tick += 1
         time.sleep(max(0.1, INTERVAL_SEC - (time.time() - now)))
 
