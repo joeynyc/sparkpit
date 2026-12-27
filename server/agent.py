@@ -211,31 +211,31 @@ NO_GPU = {
 class SmiLoop:
     """An nvidia-smi query left running, because starting nvidia-smi is nearly all of its cost.
 
-    Runs the query once, as run_cmd does, whenever the loop has nothing new: at first, and after
-    it ended, hung or printed something unexpected.
+    Its output counts only when all of it can be read. Anything else ends it, and the value comes
+    from a single run, as it does at first: a fault that only the running one still has is not shown.
     """
 
-    def __init__(self, cmd, separator):
-        self.cmd = cmd
+    def __init__(self, cmd, separator, parse, single):
+        self.cmd = [*cmd, "-lms", str(SMI_LOOP_MS)]
         self.separator = separator  # what the loop prints between two readings
+        self.parse = parse  # raises ValueError for a reading that is not complete
+        self.single = single  # the same value from one run
         self.proc = None
         self.restart_at = 0.0
 
     def read(self):
-        out = self._newest() if self.proc else ""
-        if not out:
-            out = run_cmd(self.cmd)
-            if out and not self.proc and time.monotonic() >= self.restart_at:
+        value = self._newest() if self.proc else None
+        if value is None:
+            value = self.single()
+            if not self.proc and time.monotonic() >= self.restart_at:
                 self._start()
-        return out
+        return value
 
     def _start(self):
         self.printed_at = time.monotonic()
         self.restart_at = self.printed_at + SMI_RESTART_SEC
         try:
-            self.proc = subprocess.Popen(
-                [*self.cmd, "-lms", str(SMI_LOOP_MS)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
-            )
+            self.proc = subprocess.Popen(self.cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         except OSError:
             return  # single runs carry on
         running.add(self.proc)
@@ -244,37 +244,112 @@ class SmiLoop:
         os.set_blocking(self.proc.stdout.fileno(), False)
         self.partial = b""
 
+    def _stop(self):
+        with self.proc:  # waits for the child, as in run_cmd
+            self.proc.kill()
+        running.discard(self.proc)
+        self.proc = None
+
     def _newest(self):
-        """The last whole reading printed since the previous call, or ""."""
+        """The last whole reading printed since the previous call, or None."""
         now = time.monotonic()
         # Also true if nobody read for that long: the pipe may be full, and its contents old.
         late = now - self.printed_at > CMD_TIMEOUT_SEC
         if late or self.proc.poll() is not None:
-            with self.proc:  # waits for the child, as in run_cmd
-                self.proc.kill()
-            running.discard(self.proc)
-            self.proc = None
-            return ""
+            self._stop()
+            return None
         *readings, self.partial = (self.partial + (self.proc.stdout.read() or b"")).split(self.separator)
         if not readings:
-            return ""
+            return None
         self.printed_at = now
-        return readings[-1].decode(errors="replace").strip()
+        try:
+            return self.parse(readings[-1].decode(errors="replace"))
+        except ValueError:
+            self._stop()
+            return None
 
 
-gpu_loop = SmiLoop(
-    [
-        "nvidia-smi",
-        "--id=0",
-        "--query-gpu=name,driver_version,utilization.gpu,temperature.gpu,power.draw,clocks.gr,pstate",
-        "--format=csv,noheader,nounits",
-    ],
-    b"\n",
+GPU_QUERY = [
+    "nvidia-smi",
+    "--id=0",
+    "--query-gpu=name,driver_version,utilization.gpu,temperature.gpu,power.draw,clocks.gr,pstate",
+    "--format=csv,noheader,nounits",
+]
+UNSUPPORTED = ("[N/A]", "[Not Supported]")  # the GPU does not have this value; other text is an error
+
+
+def parse_gpu(line, unsupported=()):
+    parts = [p.strip() for p in line.split(",")]
+    if len(parts) < 7 or any(p.startswith("[") and p not in unsupported for p in parts):
+        raise ValueError(line)  # an error message, such as a driver version mismatch
+    util, temp, power, clock = (0.0 if p in unsupported else float(p) for p in parts[2:6])
+    return {
+        "name": parts[0],
+        "driver": parts[1],
+        "utilPct": util,
+        "tempC": temp,
+        "powerW": power,
+        "clockGrMhz": clock,
+        "pstate": parts[6],
+    }
+
+
+def single_gpu():
+    out = run_cmd(GPU_QUERY)
+    return parse_gpu(out.splitlines()[0], UNSUPPORTED) if out else {}
+
+
+# Names can contain line breaks, hence re.S.
+APP_ROW = re.compile(r"^(\d+), (.*?), (\d+|\[N/A\]|\[Not Supported\])$", re.M | re.S)
+PROCESS_ENTRY = re.compile(
+    r"^ +Process ID +: (\d+)\n +Type +: ([CGM+]+)\n +Name +: (.*?)\n +Used GPU Memory +: (.*?)$", re.M | re.S
 )
-# Not --query-compute-apps: its loop prints nothing at all while there are no processes.
-process_loop = SmiLoop(["nvidia-smi", "-q", "-d", "PIDS"], b"\n\n\n")
-COMPUTE_PROCESS = re.compile(
-    r"Process ID +: (\d+)\n +Type +: \S*C\S*\n +Name +: (.*)\n +Used GPU Memory +: (\S+)"
+
+
+def parse_apps(out):
+    """[(pid, name, MiB)] from --query-compute-apps."""
+    rest = APP_ROW.sub("", out).split("\n")
+    if any(line.strip() and line.strip() not in UNSUPPORTED for line in rest):
+        raise ValueError(out)
+    return [(int(pid), name.strip(), int(to_float(memory))) for pid, name, memory in APP_ROW.findall(out)]
+
+
+def parse_processes(out):
+    """The same from -q -d PIDS, which lists every GPU and says "None" when one has no processes."""
+    attached = re.search(r"^Attached GPUs +: (\d+)$", out, re.M)
+    sections = re.split(r"^ +Processes(?= +:|$)", out, flags=re.M)[1:]
+    if not attached or int(attached.group(1)) != len(sections):
+        raise ValueError(out)
+    rows = []
+    for section in sections:
+        if re.match(r" +: None$", section, re.M):
+            continue
+        entries = PROCESS_ENTRY.findall(section)
+        if not entries or "Process ID" in PROCESS_ENTRY.sub("", section):
+            raise ValueError(out)
+        for pid, kind, name, memory in entries:
+            if not memory.endswith(" MiB"):
+                raise ValueError(out)
+            if kind != "G":  # C is compute, M compute through MPS, G graphics
+                rows.append((int(pid), name.strip(), int(memory[:-4])))
+    return rows
+
+
+gpu_loop = SmiLoop(GPU_QUERY, b"\n", parse_gpu, single_gpu)
+# The loop of --query-compute-apps prints nothing at all while there are no processes.
+process_loop = SmiLoop(
+    ["nvidia-smi", "-q", "-d", "PIDS"],
+    b"\n\n\n",
+    parse_processes,
+    lambda: parse_apps(
+        run_cmd(
+            [
+                "nvidia-smi",
+                "--query-compute-apps=pid,process_name,used_gpu_memory",
+                "--format=csv,noheader,nounits",
+            ]
+        )
+    ),
 )
 
 
@@ -286,25 +361,9 @@ def read_t_limit():
 
 def read_gpu():
     """Returns (gpu, bytes allocated by compute processes). Reports the first GPU."""
-    gpu = {**NO_GPU, "processes": []}
-    out = gpu_loop.read()
-    if out:
-        parts = [p.strip() for p in out.splitlines()[0].split(",")]
-        if len(parts) < 7:
-            raise ValueError(out)  # an error message, such as a driver version mismatch
-        gpu["name"], gpu["driver"] = parts[0], parts[1]
-        gpu["utilPct"] = to_float(parts[2])
-        gpu["tempC"] = to_float(parts[3])
-        gpu["powerW"] = to_float(parts[4])
-        gpu["clockGrMhz"] = to_float(parts[5])
-        gpu["pstate"] = parts[6]
-
+    gpu = {**NO_GPU, **gpu_loop.read(), "processes": []}
     allocated = 0
-    out = process_loop.read()
-    if out and "Processes" not in out:
-        raise ValueError(out)
-    for pid, name, memory in COMPUTE_PROCESS.findall(out):
-        pid, name, memory_mib = int(pid), name.strip(), int(to_float(memory))
+    for pid, name, memory_mib in process_loop.read():
         allocated += memory_mib * MIB
         cmdline = read_file(f"/proc/{pid}/cmdline").replace("\x00", " ").strip()
         gpu["processes"].append(
