@@ -123,12 +123,12 @@ function broadcastTick(tick: FleetTick): void {
     if (ws.data.kind !== "telemetry") continue;
     if (ws.data.sparseNodes) {
       if (!sparseFrame) sparseFrame = JSON.stringify({ type: "tick", payload: tick } satisfies ServerMessage);
-      ws.send(sparseFrame);
+      ws.send(sparseFrame, true);
     } else {
       if (!legacyFrame) {
         legacyFrame = JSON.stringify({ type: "tick", payload: legacyNodeTick(tick) } satisfies ServerMessage);
       }
-      ws.send(legacyFrame);
+      ws.send(legacyFrame, true);
     }
   }
 }
@@ -230,15 +230,61 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
   return json({ error: "not found" }, 404);
 }
 
-function serveStatic(url: URL): Response {
+/** Gzipped copies of the built scripts and styles, each made on its first request. */
+const gzippedAssets = new Map<string, Uint8Array<ArrayBuffer>>();
+
+/** Files under /assets have their content hash in the name, so a given URL never changes. */
+function serveAsset(req: Request, file: string): Response {
+  const asset = Bun.file(file);
+  const headers: Record<string, string> = {
+    "Content-Type": asset.type,
+    // `private`: the server only gives these to an authorized browser.
+    "Cache-Control": "private, max-age=31536000, immutable",
+    // Firefox ignores `immutable` over plain http and revalidates on reload.
+    ETag: `W/"${path.basename(file)}"`,
+    Vary: "Accept-Encoding",
+  };
+  if (etagMatches(req, headers.ETag)) return respond(null, 304, headers);
+  if (!/\.(js|css)$/.test(file) || !acceptsGzip(req)) return respond(asset, 200, headers);
+
+  let body = gzippedAssets.get(file);
+  if (!body) {
+    body = Bun.gzipSync(fs.readFileSync(file));
+    gzippedAssets.set(file, body);
+  }
+  return respond(body, 200, { ...headers, "Content-Encoding": "gzip" });
+}
+
+function acceptsGzip(req: Request): boolean {
+  return /\bgzip\b(?!\s*;\s*q=0(\.0*)?\s*(,|$))/i.test(req.headers.get("accept-encoding") ?? "");
+}
+
+function etagMatches(req: Request, etag: string): boolean {
+  return (req.headers.get("if-none-match") ?? "").split(",").some((tag) => tag.trim() === etag);
+}
+
+function serveStatic(req: Request, url: URL): Response {
   const indexFile = path.join(DIST_DIR, "index.html");
   if (!fs.existsSync(indexFile)) {
     return respond("SparkPit API online. Run `bun run build` to serve the UI.", 503);
   }
   const candidate = path.join(DIST_DIR, url.pathname);
   const insideDist = candidate.startsWith(DIST_DIR + path.sep);
-  const file = insideDist && fs.existsSync(candidate) && fs.statSync(candidate).isFile() ? candidate : indexFile;
-  return new Response(Bun.file(file), { headers: SECURITY_HEADERS });
+  const found = insideDist && fs.existsSync(candidate) && fs.statSync(candidate).isFile();
+  if (url.pathname.startsWith("/assets/")) {
+    // A tab from before an upgrade may ask for a file that is gone. Never answer that with the page.
+    return found ? serveAsset(req, candidate) : respond("Not found", 404, { "Cache-Control": "no-store" });
+  }
+
+  const file = found ? candidate : indexFile;
+  const body = fs.readFileSync(file);
+  const headers = {
+    "Content-Type": Bun.file(file).type,
+    "Cache-Control": "no-cache",
+    ETag: `W/"${Bun.hash(body).toString(36)}"`,
+  };
+  if (etagMatches(req, headers.ETag)) return respond(null, 304, headers);
+  return respond(body, 200, headers);
 }
 
 const server = Bun.serve<WsData>({
@@ -263,7 +309,10 @@ const server = Bun.serve<WsData>({
     const denial = checkAccess(req, policy);
     const isPage = !url.pathname.startsWith("/api/") && !url.pathname.startsWith("/ws/");
     if (denial === "auth" && isPage) {
-      return respond(LOCKED_PAGE, 401, { "Content-Type": "text/html; charset=utf-8" });
+      return respond(LOCKED_PAGE, 401, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
     }
     if (denial) {
       return json({ error: DENIAL_MESSAGES[denial] }, denial === "auth" ? 401 : 403);
@@ -295,14 +344,17 @@ const server = Bun.serve<WsData>({
     }
 
     if (req.method !== "GET" && req.method !== "HEAD") return respond("Method not allowed", 405);
-    return serveStatic(url);
+    return serveStatic(req, url);
   },
   websocket: {
+    // Only frames sent with `compress` set are deflated: telemetry, not terminals.
+    // "shared" is deliberate: the "dedicated" and sized modes compress telemetry far worse in Bun 1.3.
+    perMessageDeflate: { compress: "shared", decompress: false },
     open(ws) {
       if (ws.data.kind === "telemetry") {
         // Flush first so the snapshot and the next tick do not overlap.
         collector.flush();
-        ws.send(JSON.stringify({ type: "init", payload: collector.getPayload() } satisfies ServerMessage));
+        ws.send(JSON.stringify({ type: "init", payload: collector.getPayload() } satisfies ServerMessage), true);
         telemetryClients.add(ws);
         return;
       }
