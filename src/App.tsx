@@ -17,6 +17,9 @@ const OpsTerminalView = lazy(() => import("./components/OpsTerminalView"));
 
 type TabId = "overview" | "workloads" | "telemetry" | "ops";
 
+/** The usual longest pause between the two clicks of a double click. */
+const DOUBLE_CLICK_MS = 500;
+
 const TABS: { id: TabId; label: string; icon: LucideIcon }[] = [
   { id: "overview", label: "Fleet Deck", icon: LayoutDashboard },
   { id: "workloads", label: "Workloads", icon: Box },
@@ -86,9 +89,19 @@ function FleetDeck({ fleet, status }: { fleet: FleetStatePayload; status: LinkSt
   // Set once the terminals have loaded. From then on they stay mounted: unmounting would end every shell.
   const [opsView, setOpsView] = useState<HTMLDivElement | null>(null);
   useEffect(() => {
-    // Not every browser drops focus from hidden elements, and keys must never reach a shell out of sight.
-    const focused = document.activeElement;
-    if (tab !== "ops" && focused instanceof HTMLElement && opsView?.contains(focused)) focused.blur();
+    if (!opsView) return;
+    if (tab !== "ops") {
+      // Not every browser drops focus from hidden elements, and keys must never reach a shell out of sight.
+      const focused = document.activeElement;
+      if (focused instanceof HTMLElement && opsView.contains(focused)) focused.blur();
+      return;
+    }
+    // The second click of a double click on an SSH button would land in whichever shell is now under the pointer.
+    opsView.style.pointerEvents = "none";
+    const timer = setTimeout(() => {
+      opsView.style.pointerEvents = "";
+    }, DOUBLE_CLICK_MS);
+    return () => clearTimeout(timer);
   }, [tab, opsView]);
   const storage = useStorageScan();
 
