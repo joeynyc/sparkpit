@@ -67,30 +67,27 @@ test("containers with one name on two Sparks are independent", async () => {
   await onA;
 });
 
-test("a click beyond the limits is refused, not sent later", async () => {
+test("a click beyond the limit is refused, not sent later", async () => {
   const actions = new ContainerActions();
-  const running = ["one", "two", "three"].map((name) => stop(actions, "a", name));
-  expect(atLimit(actions.getState().running, "a")).toBe(true);
-  expect(atLimit(actions.getState().running, "b")).toBe(false);
-  await stop(actions, "a", "four");
-
+  const running = [stop(actions, "a", "one"), stop(actions, "a", "two")];
+  expect(atLimit(actions.getState().running)).toBe(false);
   running.push(stop(actions, "b", "one"));
-  expect(atLimit(actions.getState().running, "c")).toBe(true);
+  expect(atLimit(actions.getState().running)).toBe(true);
+  await stop(actions, "a", "three");
   await stop(actions, "c", "one");
 
   for (const { answer } of sent) answer(0);
   await Promise.all(running);
-  expect(sentTo()).toEqual(["a/one", "a/two", "a/three", "b/one"]);
-  expect(atLimit(actions.getState().running, "a")).toBe(false);
+  expect(sentTo()).toEqual(["a/one", "a/two", "b/one"]);
+  expect(atLimit(actions.getState().running)).toBe(false);
 });
 
 test("each failure stays until dismissed or until that container's next action succeeds", async () => {
   const actions = new ContainerActions();
-  const running = [stop(actions, "a", "one"), stop(actions, "a", "two"), stop(actions, "b", "one"), stop(actions, "b", "ok")];
+  const running = [stop(actions, "a", "one"), stop(actions, "a", "two"), stop(actions, "b", "one")];
   sent[0].answer(1, "permission denied\n");
   sent[1].refuse(429, "A already has 4 commands running");
   sent[2].drop();
-  sent[3].answer(0);
   await Promise.all(running);
   expect(actions.getState().failures).toEqual({
     "a/one": "docker stop one on A failed: permission denied",
@@ -100,7 +97,7 @@ test("each failure stays until dismissed or until that container's next action s
   expect(actions.getState().running).toEqual({ a: [], b: [] });
 
   const retry = stop(actions, "a", "one");
-  sent[4].answer(0);
+  sent[3].answer(0);
   await retry;
   actions.dismiss("b/one");
   expect(Object.keys(actions.getState().failures)).toEqual(["a/two"]);
