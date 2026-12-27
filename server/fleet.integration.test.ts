@@ -3,9 +3,12 @@
  * and checks it through its public HTTP and WebSocket API at several fleet sizes.
  */
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { gunzipSync, inflateRawSync, constants as zlib } from "node:zlib";
 import { applyTick } from "../shared/fleet-state";
 import type { ExecResult, FabricProbeResult, FleetStatePayload, NodeId, ServerMessage } from "../shared/types";
 
@@ -20,6 +23,7 @@ const HeaderWebSocket = WebSocket as unknown as new (
 ) => WebSocket;
 
 interface Fleet {
+  port: number;
   ids: NodeId[];
   /** SSH hosts, in the order of `ids`. */
   hosts: string[];
@@ -62,13 +66,25 @@ const offlineNodes = (state: FleetStatePayload) =>
 const connectedNodes = (state: FleetStatePayload) =>
   Object.values(state.nodes).filter((node) => node.connected).map((node) => node.id);
 
-/** Starts the server on a free port with `size` fake nodes and waits until all of them report. */
+/**
+ * Starts the server on a free port with `size` fake nodes and waits until all of them report.
+ * With `dist`, a copy of the server runs next to those built files instead of the repo's own build.
+ */
 async function startFleet(
   size: number,
   topology: "ring" | "mesh" | "switch",
-  intervalMs = 200
+  intervalMs = 200,
+  dist?: Record<string, string>
 ): Promise<Fleet> {
   const stateDir = mkdtempSync(path.join(tmpdir(), "sparkpit-fleet-"));
+  if (dist) {
+    for (const dir of ["server", "shared"]) cpSync(path.join(REPO, dir), path.join(stateDir, dir), { recursive: true });
+    for (const [name, content] of Object.entries(dist)) {
+      const file = path.join(stateDir, "dist", name);
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, content);
+    }
+  }
   const port = freePort();
   const ids = Array.from({ length: size }, (_, i) => `spark-${i}`);
   const hosts = ids.map((_, i) => `demo-spark-${i + 1}`);
@@ -80,7 +96,7 @@ async function startFleet(
     Object.entries(process.env).filter(([key]) => !/^(SPARK\d+_|SPARKPIT_|FAKE_)/.test(key))
   );
   const server = Bun.spawn([process.execPath, "server/index.ts"], {
-    cwd: REPO,
+    cwd: dist ? stateDir : REPO,
     env: {
       ...inherited,
       // demo/bin shadows ssh and ping; its ssh wrapper needs `bun` on the path.
@@ -106,6 +122,7 @@ async function startFleet(
 
   const headers = { Cookie: `sparkpit_${port}=${TOKEN}` };
   const fleet: Fleet = {
+    port,
     ids,
     hosts,
     stateDir,
@@ -334,6 +351,197 @@ test(
     } finally {
       sparseSocket.close();
       legacySocket.close();
+    }
+  },
+  TEST_TIMEOUT_MS
+);
+
+const DEFLATE = "permessage-deflate; client_max_window_bits";
+
+interface WireFrame {
+  compressed: boolean;
+  /** Payload bytes as sent, before inflating. */
+  wireBytes: number;
+  text: string;
+}
+
+/** A WebSocket client on a bare socket, because the built-in one hides how a frame travelled. */
+function openWire(fleet: Fleet, route: string, extensions?: string) {
+  const frames: WireFrame[] = [];
+  const socket = connect(fleet.port, "127.0.0.1");
+  const wire = { socket, frames, response: "" };
+  let pending: Buffer = Buffer.alloc(0);
+  let upgraded = false;
+  socket.on("data", (chunk: Buffer) => {
+    pending = Buffer.concat([pending, chunk]);
+    if (!upgraded) {
+      const end = pending.indexOf("\r\n\r\n");
+      if (end === -1) return;
+      wire.response = pending.subarray(0, end).toString();
+      upgraded = true;
+      pending = pending.subarray(end + 4);
+    }
+    while (pending.length >= 2) {
+      const short = pending[1] & 127;
+      const start = short === 127 ? 10 : short === 126 ? 4 : 2;
+      if (pending.length < start) return;
+      const wireBytes =
+        short === 127 ? Number(pending.readBigUInt64BE(2)) : short === 126 ? pending.readUInt16BE(2) : short;
+      if (pending.length < start + wireBytes) return;
+      const compressed = (pending[0] & 0x40) !== 0;
+      const payload = pending.subarray(start, start + wireBytes);
+      const text = compressed ? inflateRawSync(payload, { finishFlush: zlib.Z_SYNC_FLUSH }) : payload;
+      if ((pending[0] & 15) === 1) frames.push({ compressed, wireBytes, text: text.toString() });
+      pending = pending.subarray(start + wireBytes);
+    }
+  });
+  socket.write(
+    [
+      `GET ${route} HTTP/1.1`,
+      `Host: 127.0.0.1:${fleet.port}`,
+      `Cookie: sparkpit_${fleet.port}=${TOKEN}`,
+      "Connection: Upgrade",
+      "Upgrade: websocket",
+      "Sec-WebSocket-Version: 13",
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+      ...(extensions ? [`Sec-WebSocket-Extensions: ${extensions}`] : []),
+      "\r\n",
+    ].join("\r\n")
+  );
+  return wire;
+}
+
+test(
+  "telemetry is compressed for clients that offer it, and a dropped one does not disturb the rest",
+  async () => {
+    const fleet = await startFleet(2, "ring");
+    const sparse = openWire(fleet, "/ws/telemetry?sparse=1", DEFLATE);
+    const legacy = openWire(fleet, "/ws/telemetry", DEFLATE);
+    const plain = openWire(fleet, "/ws/telemetry?sparse=1");
+    const clients = [sparse, legacy, plain];
+    const parsed = (frames: WireFrame[]) => frames.map((frame) => JSON.parse(frame.text) as ServerMessage);
+    try {
+      await until("init and ticks on every client", async () => clients.every((wire) => wire.frames.length > 4));
+      for (const wire of [sparse, legacy]) {
+        expect(wire.response).toMatch(/sec-websocket-extensions: permessage-deflate/i);
+        expect(wire.frames.every((frame) => frame.compressed)).toBe(true);
+        expect(wire.frames[0].wireBytes).toBeLessThan(wire.frames[0].text.length / 2);
+      }
+      expect(plain.response).not.toMatch(/sec-websocket-extensions/i);
+      expect(plain.frames.some((frame) => frame.compressed)).toBe(false);
+      for (const wire of clients) {
+        const [init, ...ticks] = parsed(wire.frames);
+        if (init.type !== "init") throw new Error(`First frame is "${init.type}", expected init`);
+        expect(Object.keys(init.payload.nodes)).toEqual(fleet.ids);
+        expect(ticks.every((tick) => tick.type === "tick")).toBe(true);
+      }
+
+      // Cut the link as soon as the snapshot starts to arrive.
+      const dropped = openWire(fleet, "/ws/telemetry?sparse=1", DEFLATE);
+      await once(dropped.socket, "data");
+      dropped.socket.resetAndDestroy();
+      const seen = clients.map((wire) => wire.frames.length);
+      const again = openWire(fleet, "/ws/telemetry?sparse=1", DEFLATE);
+      clients.push(again);
+      await until("the reconnected client to go live", async () => again.frames.length > 2);
+      expect(parsed(again.frames).map((frame) => frame.type).slice(0, 2)).toEqual(["init", "tick"]);
+      await until("the other clients to keep ticking", async () =>
+        seen.every((count, i) => clients[i].frames.length > count)
+      );
+    } finally {
+      for (const wire of clients) wire.socket.destroy();
+    }
+  },
+  TEST_TIMEOUT_MS
+);
+
+test(
+  "terminal frames are never compressed",
+  async () => {
+    const fleet = await startFleet(1, "ring");
+    const terminal = openWire(fleet, `/ws/terminal?node=${fleet.ids[0]}`, DEFLATE);
+    try {
+      await until("terminal output", async () => terminal.frames.some((frame) => frame.text.includes('"output"')));
+      expect(terminal.frames.some((frame) => frame.compressed)).toBe(false);
+    } finally {
+      terminal.socket.destroy();
+    }
+  },
+  TEST_TIMEOUT_MS
+);
+
+test(
+  "built files: cache lifetimes, revalidation, compression and missing assets",
+  async () => {
+    const page = '<!doctype html><script type="module" src="/assets/index-abc123.js"></script>';
+    const script = "console.log('sparkpit');\n".repeat(200);
+    const fleet = await startFleet(1, "ring", 200, {
+      "index.html": page,
+      "assets/index-abc123.js": script,
+      "assets/font-abc123.woff2": "font bytes",
+    });
+    const get = async (route: string, headers: Record<string, string> = {}, cookie = `sparkpit_${fleet.port}=${TOKEN}`) => {
+      const res = await fetch(`http://127.0.0.1:${fleet.port}${route}`, {
+        headers: { "Accept-Encoding": "identity", Cookie: cookie, ...headers },
+        decompress: false,
+      });
+      expect(res.headers.get("content-security-policy")).toContain("default-src 'self'");
+      expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+      return { res, body: Buffer.from(await res.arrayBuffer()) };
+    };
+    const etagOf = (res: Response) => res.headers.get("etag") ?? "";
+    const js = "/assets/index-abc123.js";
+
+    // The page is always revalidated, so a new build shows up on the next load.
+    const first = await get("/");
+    expect(first.res.status).toBe(200);
+    expect(first.body.toString()).toBe(page);
+    expect(first.res.headers.get("content-type")).toContain("text/html");
+    expect(first.res.headers.get("cache-control")).toBe("no-cache");
+    const revalidated = await get("/", { "If-None-Match": `"other", ${etagOf(first.res)}` });
+    expect(revalidated.res.status).toBe(304);
+    expect(revalidated.body.length).toBe(0);
+    expect(revalidated.res.headers.get("cache-control")).toBe("no-cache");
+    writeFileSync(path.join(fleet.stateDir, "dist/index.html"), page.replace("abc123", "def456"));
+    const rebuilt = await get("/", { "If-None-Match": etagOf(first.res) });
+    expect(rebuilt.res.status).toBe(200);
+    expect(rebuilt.body.toString()).toContain("def456");
+
+    // Hashed files are kept for good, but only by the authorized browser itself.
+    for (const accept of ["gzip, deflate, br, zstd", "br, gzip;q=0.5"]) {
+      const { res, body } = await get(js, { "Accept-Encoding": accept });
+      expect(res.headers.get("content-encoding")).toBe("gzip");
+      expect(body.length).toBeLessThan(script.length / 2);
+      expect(gunzipSync(body).toString()).toBe(script);
+    }
+    for (const accept of ["identity", "br", "gzip;q=0", "gzip; q=0.0, br"]) {
+      const { res, body } = await get(js, { "Accept-Encoding": accept });
+      expect(res.headers.get("content-encoding")).toBeNull();
+      expect(body.toString()).toBe(script);
+    }
+    const asset = await get(js, { "Accept-Encoding": "gzip" });
+    expect(asset.res.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
+    expect(asset.res.headers.get("vary")).toBe("Accept-Encoding");
+    expect(asset.res.headers.get("content-type")).toContain("javascript");
+    const unchanged = await get(js, { "Accept-Encoding": "gzip", "If-None-Match": etagOf(asset.res) });
+    expect(unchanged.res.status).toBe(304);
+    expect(unchanged.body.length).toBe(0);
+    const font = await get("/assets/font-abc123.woff2", { "Accept-Encoding": "gzip" });
+    expect(font.res.headers.get("content-encoding")).toBeNull();
+    expect(font.body.toString()).toBe("font bytes");
+
+    // A tab from an older build asks for a file that no longer exists.
+    const missing = await get("/assets/index-old.js", { "Accept-Encoding": "gzip" });
+    expect(missing.res.status).toBe(404);
+    expect(missing.res.headers.get("cache-control")).toBe("no-store");
+    expect(missing.body.toString()).not.toContain("<!doctype");
+
+    // Holding a validator does not get past the lock, and the locked page is not kept.
+    for (const [route, etag] of [["/", etagOf(rebuilt.res)], [js, etagOf(asset.res)]]) {
+      const locked = await get(route, { "If-None-Match": etag }, "");
+      expect(locked.res.status).toBe(401);
+      expect(locked.res.headers.get("cache-control")).toBe("no-store");
+      expect(locked.res.headers.get("etag")).toBeNull();
     }
   },
   TEST_TIMEOUT_MS
