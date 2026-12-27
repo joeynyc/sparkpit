@@ -8,7 +8,7 @@ import { errorMessage, postJson } from "../api";
 
 type TerminalFrame = { type: "output"; data: string } | { type: "exit"; code: number };
 
-/** Characters parsed between two acknowledgements. The server resumes ssh below twice this many. */
+/** Characters parsed between two acknowledgements, well below what the server lets a tab fall behind. */
 const ACK_EVERY = 32 * 1024;
 
 interface SshTerminalPaneProps {
@@ -58,7 +58,7 @@ function SshTerminalPane({ node, onSocketChange, onClose }: SshTerminalPaneProps
       }
     };
 
-    // The server pauses ssh while too much output is unacknowledged. Counts are totals for the session.
+    // The server holds output back until earlier output is acknowledged. Counts are session totals.
     let parsed = 0;
     let acked = 0;
     const acknowledge = () => {
@@ -66,16 +66,11 @@ function SshTerminalPane({ node, onSocketChange, onClose }: SshTerminalPaneProps
       acked = parsed;
       ws.send(JSON.stringify({ type: "ack", data: parsed }));
     };
-    // Browsers slow a hidden tab's parsing down, so the server must not pause ssh for one.
-    const syncHidden = () => {
-      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "hidden", data: document.hidden }));
-    };
 
     ws.onopen = () => {
       setStatus("live");
       onSocketChange(node.id, ws);
       syncSize();
-      syncHidden();
     };
     ws.onmessage = (ev) => {
       const frame = JSON.parse(ev.data) as TerminalFrame;
@@ -102,11 +97,9 @@ function SshTerminalPane({ node, onSocketChange, onClose }: SshTerminalPaneProps
     });
     const resizeObserver = new ResizeObserver(syncSize);
     resizeObserver.observe(el);
-    document.addEventListener("visibilitychange", syncHidden);
 
     return () => {
       resizeObserver.disconnect();
-      document.removeEventListener("visibilitychange", syncHidden);
       input.dispose();
       ws.onopen = null;
       ws.onmessage = null;

@@ -1,13 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { redactSecrets } from "./redact";
-import {
-  assertSafeSshHost,
-  readCapped,
-  shellQuote,
-  sshCommandArgs,
-  sshTerminalArgs,
-  withRemoteDeadline,
-} from "./ssh";
+import { assertSafeSshHost, readCapped, shellQuote, sshCommandArgs, withRemoteDeadline } from "./ssh";
 
 function streamOf(...chunks: string[]): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
@@ -53,10 +46,6 @@ describe("ssh host validation", () => {
     const args = sshCommandArgs("spark-1", "uptime");
     expect(args.slice(-3)).toEqual(["--", "spark-1", "uptime"]);
     expect(args.join(" ")).not.toContain("StrictHostKeyChecking");
-  });
-
-  test("a terminal never becomes or uses a shared connection, which pausing it would freeze", () => {
-    expect(sshTerminalArgs("spark-1").join(" ")).toContain("-o ControlPath=none -- spark-1");
   });
 });
 

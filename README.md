@@ -171,7 +171,7 @@ SparkPit can run commands on your Sparks, so it is locked down:
 
 Anyone who has the access link can run commands as your SSH user on every Spark you listed. Treat it like a password.
 
-SparkPit keeps one SSH connection open per Spark while it runs (control sockets named `~/.ssh/sparkpit-*`). They close by themselves a minute after it stops. Each open terminal has a connection of its own.
+SparkPit keeps one SSH connection open per Spark while it runs (control sockets named `~/.ssh/sparkpit-*`). They close by themselves a minute after it stops.
 
 ## License
 

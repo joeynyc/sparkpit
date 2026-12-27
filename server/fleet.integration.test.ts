@@ -66,7 +66,7 @@ const connectedNodes = (state: FleetStatePayload) =>
 
 /**
  * Starts the server on a free port with `size` fake nodes and waits until all of them report.
- * `paneCommand` replaces the fake shell in terminals; its process ID is written to `pane.pid`.
+ * `paneCommand` replaces the fake shell in terminals.
  */
 async function startFleet(
   size: number,
@@ -88,7 +88,7 @@ async function startFleet(
     writeFileSync(
       path.join(paneBin, "ssh"),
       `#!/bin/sh
-if [ "$1" = -tt ]; then echo $$ > '${stateDir}/pane.pid'; exec ${paneCommand}; fi
+if [ "$1" = -tt ]; then exec ${paneCommand}; fi
 exec '${demoBin}/ssh' "$@"
 `,
       { mode: 0o755 }
@@ -446,54 +446,33 @@ test(
 /** What `seq 1 <last>` prints through a terminal. */
 const seqOutput = (last: number) => Array.from({ length: last }, (_, i) => `${i + 1}\r\n`).join("");
 
-/** Collects a terminal's output. Nothing is acknowledged unless `acknowledge` is called. */
+/** Collects a terminal's output without acknowledging it. */
 function readTerminal(socket: WebSocket) {
   const terminal = {
     text: "",
     exitCode: undefined as number | undefined,
-    acknowledge: () => socket.send(JSON.stringify({ type: "ack", data: terminal.text.length })),
-    onOutput: () => {},
   };
   socket.onmessage = (event) => {
     const frame = JSON.parse(String(event.data)) as { type: string; data: string; code: number };
-    if (frame.type === "exit") {
-      terminal.exitCode = frame.code;
-    } else {
-      terminal.text += frame.data;
-      terminal.onOutput();
-    }
+    if (frame.type === "exit") terminal.exitCode = frame.code;
+    else terminal.text += frame.data;
   };
   return terminal;
 }
 
-/** Process state as `ps` prints it ("T" means stopped), or "" once the process is gone. */
-const processState = (pid: string) =>
-  Bun.spawnSync(["ps", "-o", "stat=", "-p", pid]).stdout.toString().trim();
-
-/** Resolves to the process ID of the terminal's ssh once that is stopped. */
-const untilPaused = (fleet: Fleet) =>
-  until("the terminal's ssh to be paused", async () => {
-    const file = path.join(fleet.stateDir, "pane.pid");
-    const pid = existsSync(file) && readFileSync(file, "utf8").trim();
-    return pid && processState(pid).startsWith("T") && pid;
-  });
-
 test(
-  "a terminal flood waits for a slow reader and loses nothing",
+  "a terminal tab that stops responding gets little, holds up nothing, and is sent the end",
   async () => {
     const last = 3_000_000; // 25 MB: more than the server's socket queue holds
     const fleet = await startFleet(1, "ring", 1500, `seq 1 ${last}`);
     const socket = fleet.terminal(true);
     const terminal = readTerminal(socket);
     try {
-      await untilPaused(fleet);
-      expect(terminal.text.length).toBeLessThan(2 * 1024 * 1024);
-      terminal.onOutput = terminal.acknowledge;
-      terminal.acknowledge();
-      await until("the end of the output", async () => terminal.exitCode !== undefined);
+      await until("the command to end without acknowledgements", async () => terminal.exitCode !== undefined);
       expect(terminal.exitCode).toBe(0);
-      // Not toBe(text): a failure would print 25 MB.
-      expect(terminal.text === seqOutput(last)).toBe(true);
+      expect(terminal.text.length).toBeLessThan(2 * 1024 * 1024);
+      const end = terminal.text.slice(-1024 * 1024);
+      expect(seqOutput(last).endsWith(end)).toBe(true);
     } finally {
       socket.close();
     }
@@ -502,9 +481,9 @@ test(
 );
 
 test(
-  "a terminal client that never acknowledges is never paused",
+  "a terminal client that never acknowledges still gets all output",
   async () => {
-    const last = 200_000; // 1.5 MB: far above the pause limit, well within the socket queue
+    const last = 200_000; // 1.5 MB: far above the window, well within the socket queue
     const fleet = await startFleet(1, "ring", 1500, `seq 1 ${last}`);
     const socket = fleet.terminal(false);
     const terminal = readTerminal(socket);
@@ -518,45 +497,3 @@ test(
   },
   TEST_TIMEOUT_MS
 );
-
-test(
-  "a hidden tab that parses nothing does not hold up the command, and still gets its end",
-  async () => {
-    const last = 3_000_000;
-    const fleet = await startFleet(1, "ring", 1500, `seq 1 ${last}`);
-    const socket = fleet.terminal(true);
-    const terminal = readTerminal(socket);
-    socket.onopen = () => socket.send(JSON.stringify({ type: "hidden", data: true }));
-    try {
-      await until("the end of the output", async () => terminal.exitCode !== undefined);
-      expect(terminal.text.length).toBeLessThan(9 * 1024 * 1024);
-      expect(terminal.text.includes("Output skipped")).toBe(true);
-      expect(terminal.text.slice(-18)).toBe(`${last - 1}\r\n${last}\r\n`);
-    } finally {
-      socket.close();
-    }
-  },
-  TEST_TIMEOUT_MS
-);
-
-for (const [what, end] of [
-  ["the tab closes", async (socket: WebSocket) => socket.close()],
-  ["the server shuts down", async () => stopFleet?.()],
-] as const) {
-  test(
-    `no stopped ssh stays behind when ${what} while it is paused`,
-    async () => {
-      const fleet = await startFleet(1, "ring", 1500, "seq 1 100000000");
-      const socket = fleet.terminal(true);
-      readTerminal(socket);
-      try {
-        const pid = await untilPaused(fleet);
-        await end(socket);
-        await until("the terminal's ssh to exit", async () => processState(pid) === "");
-      } finally {
-        socket.close();
-      }
-    },
-    TEST_TIMEOUT_MS
-  );
-}

@@ -14,7 +14,7 @@ import {
 } from "./security";
 import { sshTerminalArgs } from "./ssh";
 import { execTargets, isConfiguredNode } from "./targets";
-import { endTerminal, TerminalFlow } from "./terminal-flow";
+import { TerminalFlow } from "./terminal-flow";
 
 const DIST_DIR = path.resolve(import.meta.dir, "../dist");
 const MAX_TERMINALS = 8;
@@ -22,16 +22,16 @@ const MAX_COMMAND_LENGTH = 4096;
 const MAX_REQUEST_BODY_BYTES = 64 * 1024;
 const MAX_WS_BACKLOG_BYTES = 4 * 1024 * 1024;
 
-interface TerminalData {
-  kind: "terminal";
-  nodeId: NodeId;
-  /** The browser acknowledges output. Tabs from older builds do not. */
-  acks: boolean;
-  proc?: Bun.Subprocess;
-  flow?: TerminalFlow;
-}
-
-type WsData = { kind: "telemetry"; sparseNodes: boolean } | TerminalData;
+type WsData =
+  | { kind: "telemetry"; sparseNodes: boolean }
+  | {
+      kind: "terminal";
+      nodeId: NodeId;
+      /** The browser acknowledges output. Tabs from older builds do not. */
+      acks: boolean;
+      proc?: Bun.Subprocess;
+      flow?: TerminalFlow;
+    };
 
 const policy = createAccessPolicy(SERVER_PORT, process.env.SPARKPIT_TOKEN || undefined);
 
@@ -91,7 +91,6 @@ function sanitizeContainerName(name: unknown): string | null {
 
 const telemetryClients = new Set<Bun.ServerWebSocket<WsData>>();
 let openTerminals = 0;
-const terminals = new Set<TerminalData>();
 let collector: FleetCollector;
 
 function legacyNodeTick(tick: FleetTick): FleetTick {
@@ -315,8 +314,9 @@ const server = Bun.serve<WsData>({
 
       // Streaming decode: a multi-byte character may straddle two PTY chunks.
       const decoder = new TextDecoder();
-      const send = (data: string) => ws.send(JSON.stringify({ type: "output", data })) !== 0;
-      let flow: TerminalFlow | undefined;
+      const send = (data: string) => ws.send(JSON.stringify({ type: "output", data }));
+      const flow = ws.data.acks ? new TerminalFlow(send) : undefined;
+      ws.data.flow = flow;
       const proc = Bun.spawn(sshTerminalArgs(NODES[ws.data.nodeId].sshHost), {
         env: { ...process.env, TERM: "xterm-256color", COLORTERM: "truecolor" },
         terminal: {
@@ -330,13 +330,8 @@ const server = Bun.serve<WsData>({
         },
       });
       ws.data.proc = proc;
-      if (ws.data.acks) {
-        flow = new TerminalFlow(proc, send);
-        ws.data.flow = flow;
-      }
-      terminals.add(ws.data);
       proc.exited.then((code) => {
-        flow?.catchUp();
+        flow?.finish();
         ws.send(JSON.stringify({ type: "exit", code }));
         ws.close();
       });
@@ -354,8 +349,6 @@ const server = Bun.serve<WsData>({
         ws.data.proc.terminal.write(parsed.data);
       } else if (parsed.type === "ack") {
         ws.data.flow?.acknowledge(parsed.data);
-      } else if (parsed.type === "hidden") {
-        ws.data.flow?.setHidden(parsed.data === true);
       } else if (parsed.type === "resize") {
         const cols = Math.max(20, Math.min(300, Math.floor(Number(parsed.cols) || 100)));
         const rows = Math.max(6, Math.min(120, Math.floor(Number(parsed.rows) || 28)));
@@ -368,8 +361,8 @@ const server = Bun.serve<WsData>({
         return;
       }
       openTerminals--;
-      terminals.delete(ws.data);
-      if (ws.data.proc) endTerminal(ws.data.proc, ws.data.flow);
+      ws.data.proc?.terminal?.close();
+      ws.data.proc?.kill();
     },
   },
 });
@@ -379,12 +372,9 @@ console.log("Open this link once to authorize your browser:");
 console.log(`  http://127.0.0.1:${server.port}/auth?token=${policy.token}`);
 
 function shutdown(): void {
-  for (const { proc, flow } of terminals) if (proc) endTerminal(proc, flow);
   collector.stop();
   server.stop();
   process.exit(0);
 }
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
-// Closing the terminal window. Not when output goes elsewhere: `nohup` relies on SIGHUP being ignored.
-if (process.stdout.isTTY) process.on("SIGHUP", shutdown);

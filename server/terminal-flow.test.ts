@@ -1,159 +1,118 @@
-import { afterEach, beforeEach, expect, jest, test } from "bun:test";
-import { endTerminal, PAUSE_LIMIT_MS, TerminalFlow } from "./terminal-flow";
+import { expect, test } from "bun:test";
+import { Terminal } from "@xterm/xterm";
+import { TerminalFlow } from "./terminal-flow";
 
 const KB = 1024;
-const MB = 1024 * KB;
-let signals: string[];
-let shown: string;
-let socketFull: boolean;
-let flow: TerminalFlow;
 
-const ssh = { kill: (signal?: string | number) => void signals.push(String(signal ?? "SIGTERM")) };
-
-beforeEach(() => {
-  jest.useFakeTimers();
-  signals = [];
-  shown = "";
-  socketFull = false;
-  flow = new TerminalFlow(ssh, (text) => {
-    if (!socketFull) shown += text;
-    return !socketFull;
-  });
-});
-afterEach(() => {
-  jest.useRealTimers();
-});
-
-/** Half of a surrogate pair does not survive UTF-8. */
-const hasWholeCharacters = (text: string) => Buffer.from(text).toString() === text;
-
-/** What the tab gets after stalling behind `before` characters while `texts` were printed. */
-function shownAfterStall(texts: string[], before = 300 * KB): string {
-  flow.output("x".repeat(before));
-  jest.advanceTimersByTime(PAUSE_LIMIT_MS);
-  for (const text of texts) flow.output(text);
-  expect(shown.length).toBe(before);
-  flow.acknowledge(before);
-  return shown.slice(before);
+/** A flow whose browser has parsed nothing yet. */
+function collect() {
+  const frames: string[] = [];
+  const flow = new TerminalFlow((text) => frames.push(text));
+  return { flow, text: () => frames.join("") };
 }
 
-test("ssh is paused at the high-water mark and resumed only once most output is acknowledged", () => {
-  flow.output("x".repeat(256 * KB));
-  expect(signals).toEqual([]);
-  flow.output("x".repeat(64 * KB));
-  flow.output("x".repeat(16 * KB)); // was already in the PTY
-  expect(signals).toEqual(["SIGSTOP"]);
-  flow.acknowledge(200 * KB);
-  expect(signals).toEqual(["SIGSTOP"]);
-  flow.acknowledge(300 * KB);
-  expect(signals).toEqual(["SIGSTOP", "SIGCONT"]);
-  expect(shown.length).toBe(336 * KB);
-});
+/** Everything a person can see or scroll to in a real terminal, and the state further output meets. */
+async function screenAfter(output: string): Promise<unknown> {
+  const term = new Terminal({ cols: 300, rows: 100, allowProposedApi: true });
+  await new Promise<void>((resolve) => term.write(output, resolve));
+  const { normal, active } = term.buffer;
+  const rows = Array.from({ length: normal.length }, (_, i) => normal.getLine(i)?.translateToString(true));
+  // Text written next shows the current colors, styles and character set.
+  await new Promise<void>((resolve) => term.write("\r\nqx", resolve));
+  const cell = active.getLine(active.baseY + active.cursorY)?.getCell(0);
+  const next = [cell?.getChars(), cell?.getFgColor(), cell?.getBgColor(), cell?.isBold(), cell?.isUnderline()];
+  const state = { rows, screen: active.type, modes: { ...term.modes }, next };
+  term.dispose();
+  return state;
+}
 
-test("nonsense acknowledgements neither resume ssh nor buy future credit", () => {
-  flow.output("x".repeat(300 * KB));
-  for (const bad of ["300000", null, undefined, Number.NaN, -1, {}]) flow.acknowledge(bad);
-  expect(signals).toEqual(["SIGSTOP"]);
-  flow.acknowledge(Number.MAX_VALUE);
-  flow.output("x".repeat(300 * KB));
-  expect(signals).toEqual(["SIGSTOP", "SIGCONT", "SIGSTOP"]);
-});
+/** What a tab that parses nothing until the end was sent, for a flood that follows `before`. */
+function slowTab(before: string, flood: string, chunk = 16_381): string {
+  const { flow, text } = collect();
+  const output = before + flood;
+  for (let i = 0; i < output.length; i += chunk) flow.output(output.slice(i, i + chunk));
+  flow.finish();
+  expect(text().length).toBeLessThan(output.length - 500 * KB);
+  return text();
+}
 
-test("a pause ends at the limit even if the tab keeps acknowledging a little", () => {
-  flow.output("x".repeat(400 * KB));
-  jest.advanceTimersByTime(PAUSE_LIMIT_MS / 2);
-  flow.acknowledge(32 * KB);
-  jest.advanceTimersByTime(PAUSE_LIMIT_MS / 2 - 1);
-  flow.acknowledge(64 * KB);
-  expect(signals).toEqual(["SIGSTOP"]);
-  jest.advanceTimersByTime(1);
-  expect(signals).toEqual(["SIGSTOP", "SIGCONT"]);
-  // Still behind, so new output waits instead of stopping ssh again.
-  flow.output("y");
-  flow.acknowledge(96 * KB);
-  expect(signals).toEqual(["SIGSTOP", "SIGCONT"]);
-  flow.acknowledge(400 * KB);
-  expect(shown).toEndWith("xy");
-});
+const LOG = Array.from(
+  { length: 40_000 },
+  (_, i) => `\x1b[32mINFO\x1b[0m seq=${i} \x1b[1;34m[loggers.py:123]\x1b[0m Avg generation throughput 84.7 tokens/s\r\n`
+).join("");
 
-test("a stalled tab gets everything if little was held back", () => {
-  expect(shownAfterStall(["one\r\n", "two\r\n"])).toBe("one\r\ntwo\r\n");
-  flow.output("$ ");
-  expect(shown).toEndWith("two\r\n$ ");
-  expect(signals).toEqual(["SIGSTOP", "SIGCONT"]);
-});
-
-test("a tab stalled during a flood is told that output was skipped and still gets the prompt", () => {
-  const lines = Array.from({ length: 100_000 }, (_, i) => `line ${i}\r\n`);
-  const caughtUp = shownAfterStall([...lines, "$ "]);
-  expect(caughtUp).toMatch(/^[^x]*Output skipped[^\n]*\r\nline \d+\r\n/);
-  expect(caughtUp).toEndWith("line 99999\r\n$ ");
-  expect(caughtUp.length).toBeLessThan(70 * KB);
-});
-
-test("skipped output without newlines resumes at an escape sequence", () => {
-  // Every possible cut position within one repetition.
-  const unit = "\x1b[10;20H\x1b[38;5;196m😀";
-  for (let shift = 0; shift < unit.length; shift++) {
-    shown = "";
-    flow = new TerminalFlow(ssh, (text) => {
-      shown += text;
-      return true;
-    });
-    const caughtUp = shownAfterStall([unit.repeat(10_000), "z".repeat(shift)]);
-    const [, resumed] = caughtUp.split("keep up]\x1b[0m\r\n");
-    expect(resumed).toStartWith("\x1b[");
-    expect(hasWholeCharacters(resumed)).toBe(true);
+test("a tab that keeps up gets every character, at once and in order", () => {
+  const { flow, text } = collect();
+  let expected = "";
+  for (let i = 0; i < 5000; i++) {
+    const chunk = `line ${i} é😀\x1b[3${i % 8}m\r\n`.repeat(20);
+    expected += chunk;
+    flow.output(chunk);
+    expect(text().length).toBe(expected.length);
+    flow.acknowledge(expected.length);
   }
+  expect(text() === expected).toBe(true);
 });
 
-test("skipped plain text without newlines is not cut through a character", () => {
-  const caughtUp = shownAfterStall(["😀".repeat(100_000), "$"]);
-  expect(hasWholeCharacters(caughtUp)).toBe(true);
-  expect(caughtUp).toEndWith("😀$");
+test("a tab that is briefly behind still gets every character", () => {
+  const { flow, text } = collect();
+  const burst = LOG.slice(0, 1200 * KB);
+  for (let i = 0; i < burst.length; i += 4096) flow.output(burst.slice(i, i + 4096));
+  expect(text().length).toBeLessThan(300 * KB);
+  while (text().length < burst.length) {
+    const before = text().length;
+    flow.acknowledge(before - 31 * KB); // the browser reports only every 32K
+    expect(text().length).toBeGreaterThan(before);
+  }
+  expect(text() === burst).toBe(true);
 });
 
-test("a hidden tab never pauses ssh: past its allowance the newest output is kept", () => {
-  flow.setHidden(true);
-  for (let i = 0; i < 9 * 16; i++) flow.output("x".repeat(64 * KB));
-  flow.output("$ ");
-  jest.advanceTimersByTime(PAUSE_LIMIT_MS * 2);
-  expect(signals).toEqual([]);
-  const sent = shown.length;
-  expect(sent).toBeLessThan(9 * MB);
-  // Slow parsing alone does not bring the output back in pieces, each with its own note.
-  flow.acknowledge(MB);
-  flow.setHidden(false);
-  expect(shown.length).toBe(sent);
-  flow.acknowledge(sent);
-  expect(shown.slice(sent)).toMatch(/Output skipped.*\r\nx+\$ $/);
-  expect(signals).toEqual([]);
+test("nonsense acknowledgements release nothing and buy no future credit", () => {
+  const { flow, text } = collect();
+  for (let i = 0; i < 40; i++) flow.output("x".repeat(16 * KB));
+  const held = text().length;
+  for (const bad of ["300000", null, undefined, Number.NaN, -1, {}]) flow.acknowledge(bad);
+  expect(text().length).toBe(held);
+  flow.acknowledge(Number.MAX_VALUE);
+  expect(text().length).toBeLessThan(held + 300 * KB);
 });
 
-test("hiding the tab releases a paused ssh, and showing it restores the normal limit", () => {
-  flow.output("x".repeat(300 * KB));
-  flow.setHidden(true);
-  flow.output("x".repeat(300 * KB));
-  expect(signals).toEqual(["SIGSTOP", "SIGCONT"]);
-  flow.setHidden(false);
-  flow.output("x");
-  expect(signals).toEqual(["SIGSTOP", "SIGCONT", "SIGSTOP"]);
+test("after a flood, a slow tab ends up with the same screen, scrollback and state as a fast one", async () => {
+  const lines = `${LOG}$ `;
+  expect(await screenAfter(slowTab("", lines))).toEqual(await screenAfter(lines));
 });
 
-test("output the socket refuses is kept and arrives once the tab has caught up", () => {
-  flow.output("x".repeat(200 * KB));
-  socketFull = true;
-  flow.output("refused ");
-  socketFull = false;
-  flow.output("$ ");
-  flow.acknowledge(200 * KB);
-  expect(shown.slice(200 * KB)).toBe("refused $ ");
+// Each program changes the terminal, and the change falls into the output that is dropped.
+const LOST_IN_FLOOD: Record<string, string> = {
+  "bracketed paste, cursor keys and mouse modes": "\x1b[?2004;1h\x1b[?1000h\x1b[?1000l\x1b[?1002h\x1b=",
+  "a full-screen program that exits": "\x1b[?1049h\x1b[5;20r\x1b[2J\x1b[?1h\x1b=editor\x1b[r\x1b[?1l\x1b>\x1b[?1049l",
+  "line drawing characters": "\x1b(0",
+  "colors and styles": "\x1b[0m\x1b[1m\x1b[31m\x1b[44m",
+  "a full reset after other modes": "\x1b[?2004h\x1b[?1h\x1bc\x1b[?2004h",
+  "insert mode": "\x1b[4h",
+};
+for (const [what, sequences] of Object.entries(LOST_IN_FLOOD)) {
+  test(`a slow tab is left in the right state: ${what}`, async () => {
+    // Plain text, so that nothing in the flood itself puts the state right. Shifted through a chunk
+    // border to cover sequences that are split between two chunks.
+    const flood = "plain text of a log line\r\n".repeat(60_000);
+    for (const shift of [0, 1 / 3, 2 / 3].map((part) => Math.floor(part * sequences.length))) {
+      const before = "x".repeat(16_381 * 40 - shift);
+      expect(await screenAfter(slowTab(before, sequences + flood))).toEqual(
+        await screenAfter(before + sequences + flood)
+      );
+    }
+  }, 20_000);
+}
+
+test("a window title cut short by dropped output does not swallow what follows", async () => {
+  const flood = `rest of the title\x07${"plain text of a log line\r\n".repeat(60_000)}`;
+  const before = `${"x".repeat(16_381 * 40)}\x1b]0;`;
+  expect(await screenAfter(slowTab(before, flood))).toEqual(await screenAfter(before + flood));
 });
 
-test("ending a paused terminal lets ssh run before anything else", () => {
-  flow.output("x".repeat(300 * KB));
-  const terminal = { close: () => void signals.push("close") } as unknown as Bun.Terminal;
-  endTerminal({ ...ssh, terminal }, flow);
-  jest.advanceTimersByTime(PAUSE_LIMIT_MS * 2);
-  expect(signals).toEqual(["SIGSTOP", "SIGCONT", "close", "SIGTERM"]);
+test("colors that end inside the dropped output do not stay on", async () => {
+  const flood = "plain text of a log line\r\n".repeat(120_000);
+  const before = `\x1b[31mred${"x".repeat(600 * KB)}`;
+  expect(await screenAfter(slowTab(before, `\x1b[m${flood}`))).toEqual(await screenAfter(`${before}\x1b[m${flood}`));
 });
