@@ -6,25 +6,24 @@ export interface Panes {
   recipients: NodeId[];
 }
 
-/** What a visit starts with: the node whose SSH button led here, or else every node of a small fleet. */
-function startingNodes(nodeIds: NodeId[], requested?: NodeId): NodeId[] {
-  if (requested !== undefined) return nodeIds.filter((id) => id === requested);
-  return nodeIds.length <= 2 ? nodeIds : [];
-}
-
+/** The first visit: the node whose SSH button led here, or else every node of a small fleet. */
 export function firstPanes(nodeIds: NodeId[], requested?: NodeId): Panes {
-  const open = startingNodes(nodeIds, requested);
+  let open = nodeIds.length <= 2 ? nodeIds : [];
+  if (requested !== undefined) open = nodeIds.filter((id) => id === requested);
   return { open, recipients: open };
 }
 
 /**
- * Coming back keeps every terminal open, but a broadcast reaches at most the nodes a first visit
- * would start with. Terminals left open earlier take part again only when the user says so.
+ * Leaving keeps the terminals but takes them out of the broadcast. They may hold a half-typed line
+ * or a waiting prompt, which a broadcast line would complete, so only the user can put them back.
  */
-export function returnToPanes({ open }: Panes, nodeIds: NodeId[], requested?: NodeId): Panes {
-  const recipients = startingNodes(nodeIds, requested);
-  if (requested === undefined) return { open, recipients: recipients.filter((id) => open.includes(id)) };
-  return { open: [...open, ...recipients.filter((id) => !open.includes(id))], recipients };
+export function leavePanes({ open }: Panes): Panes {
+  return { open, recipients: [] };
+}
+
+/** Arriving by a node's SSH button opens its terminal. One that is open already stays as it was. */
+export function arriveAtPanes(panes: Panes, requested?: NodeId): Panes {
+  return requested === undefined || panes.open.includes(requested) ? panes : togglePane(panes, requested);
 }
 
 /** Changes one terminal only: the ones that were left out of the broadcast stay out. */

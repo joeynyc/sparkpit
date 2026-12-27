@@ -6,7 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { ExecResult, NodeId, NodeSnapshot } from "../../shared/types";
 import { errorMessage, postJson } from "../api";
 import { HeldOutput } from "../utils/held-output";
-import { firstPanes, includeAllOpen, returnToPanes, togglePane } from "../utils/panes";
+import { arriveAtPanes, firstPanes, includeAllOpen, leavePanes, togglePane } from "../utils/panes";
 
 type TerminalFrame = { type: "output"; data: string } | { type: "exit"; code: number };
 
@@ -176,12 +176,16 @@ export default function OpsTerminalView({ nodes, visible, requestedNodeId }: Ops
     setSockets((prev) => prev[id] === socket ? prev : { ...prev, [id]: socket });
   }, []);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: only an arrival counts, not a nav click while already here
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only arriving and leaving count, not a nav click while already here
   useEffect(() => {
-    if (!visible) return;
-    // Terminals and results are kept. What a click would send, and where to, starts over as on a first visit.
-    setPanes((prev) => returnToPanes(prev, nodeIds, requestedNodeId));
-    setTargets(requestedNodeId === undefined ? nodeIds : [requestedNodeId]);
+    if (visible) {
+      setPanes((prev) => arriveAtPanes(prev, requestedNodeId));
+      if (requestedNodeId !== undefined) setTargets([requestedNodeId]);
+      return;
+    }
+    // Terminals and results are kept. What a click would send, and where to, starts over.
+    setPanes(leavePanes);
+    setTargets(nodeIds);
     setCommand(DEFAULT_COMMAND);
     setSyncInput("");
   }, [visible]);
@@ -362,7 +366,7 @@ export default function OpsTerminalView({ nodes, visible, requestedNodeId }: Ops
             BROADCAST TO: {recipientIds.length
               ? recipientIds.map((id) => `${nodes[id].label} (${id})`).join(" · ")
               : "NO TERMINALS"}
-            {leftOut > 0 && ` · ${leftOut} OPEN BUT LEFT OUT`}
+            {leftOut > 0 && ` · NOT TO ${leftOut} KEPT OPEN, WHICH MAY HOLD UNFINISHED INPUT`}
           </label>
           <form
             className="cmd-form"
@@ -392,6 +396,7 @@ export default function OpsTerminalView({ nodes, visible, requestedNodeId }: Ops
               <button
                 type="button"
                 className="btn btn-sm"
+                title="Terminals kept from before may hold unfinished input: your line would be added to it"
                 onClick={() => {
                   setPanes(includeAllOpen);
                   setSyncInput("");
