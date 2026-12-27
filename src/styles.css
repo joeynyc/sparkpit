@@ -1071,6 +1071,12 @@ body {
   white-space: nowrap;
 }
 
+/* Names often differ only at the end. They wrap: unlike a status, a name does not change. */
+.container-table td:nth-child(2) {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
 .data-table tr:hover td {
   background: rgba(255, 255, 255, 0.025);
 }
@@ -1098,7 +1104,7 @@ body {
   color: var(--fg-muted);
 }
 
-/* Columns and row heights do not depend on the content, so a changed status cannot move any button. */
+/* Columns do not depend on the content and only names wrap, so a changed status cannot move any button. */
 .container-table {
   table-layout: fixed;
   min-width: 940px;
