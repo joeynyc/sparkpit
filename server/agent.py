@@ -4,11 +4,10 @@ Streamed to each node over SSH and run by the system python3 (stdlib only, no
 install step). Prints one JSON object per second on stdout, matching the
 NodeTelemetry type in shared/types.ts, and exits when stdout closes.
 
-Commands and driver calls run on background threads (see Source), so one that
-is slow or hung delays a sample by GRACE_SEC at most.
+Commands run on background threads (see Source), so one that is slow or hung
+delays a sample by GRACE_SEC at most.
 """
 
-import ctypes
 import glob
 import ipaddress
 import json
@@ -25,7 +24,8 @@ GRACE_SEC = 0.25  # longest a sample waits for the commands it started
 CMD_TIMEOUT_SEC = 2.5
 SLOW_EVERY = 4  # ticks between docker / ss / ps refreshes
 TOPOLOGY_EVERY = 15  # ticks between interface re-detection
-NVML_RETRY_SEC = 30  # nvidia-smi is used this long after the driver library fails
+SMI_LOOP_MS = 500  # how often an nvidia-smi left running prints a new reading
+SMI_RESTART_SEC = 30  # shortest time between two starts of one
 TOP_PROCESSES = 8
 MIB = 1024 * 1024
 
@@ -191,26 +191,81 @@ NO_GPU = {
 }
 
 
-def gpu_process(pid, name, memory_mib):
-    cmdline = read_file(f"/proc/{pid}/cmdline").replace("\x00", " ").strip()
-    return {"pid": pid, "name": name, "memoryMiB": memory_mib, "cmdline": (cmdline or name)[:220]}
+class SmiLoop:
+    """An nvidia-smi query left running, because starting nvidia-smi is nearly all of its cost.
+
+    Runs the query once, as run_cmd does, whenever the loop has nothing new: at first, and after
+    it ended, hung or printed something unexpected.
+    """
+
+    def __init__(self, cmd, separator):
+        self.cmd = cmd
+        self.separator = separator  # what the loop prints between two readings
+        self.proc = None
+        self.restart_at = 0.0
+
+    def read(self):
+        out = self._newest() if self.proc else ""
+        if not out:
+            out = run_cmd(self.cmd)
+            if out and not self.proc and time.monotonic() >= self.restart_at:
+                self._start()
+        return out
+
+    def _start(self):
+        self.proc = subprocess.Popen(
+            [*self.cmd, "-lms", str(SMI_LOOP_MS)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+        )
+        running.add(self.proc)
+        os.set_blocking(self.proc.stdout.fileno(), False)
+        self.partial = b""
+        self.printed_at = time.monotonic()
+        self.restart_at = self.printed_at + SMI_RESTART_SEC
+
+    def _newest(self):
+        """The last whole reading printed since the previous call, or ""."""
+        now = time.monotonic()
+        # Also true if nobody read for that long: the pipe may be full, and its contents old.
+        late = now - self.printed_at > CMD_TIMEOUT_SEC
+        if late or self.proc.poll() is not None:
+            with self.proc:  # waits for the child, as in run_cmd
+                self.proc.kill()
+            running.discard(self.proc)
+            self.proc = None
+            return ""
+        *readings, self.partial = (self.partial + (self.proc.stdout.read() or b"")).split(self.separator)
+        if not readings:
+            return ""
+        self.printed_at = now
+        return readings[-1].decode(errors="replace").strip()
 
 
-def smi_t_limit():
+gpu_loop = SmiLoop(
+    [
+        "nvidia-smi",
+        "--id=0",
+        "--query-gpu=name,driver_version,utilization.gpu,temperature.gpu,power.draw,clocks.gr,pstate",
+        "--format=csv,noheader,nounits",
+    ],
+    b"\n",
+)
+# Not --query-compute-apps: its loop prints nothing at all while there are no processes.
+process_loop = SmiLoop(["nvidia-smi", "-q", "-d", "PIDS"], b"\n\n\n")
+COMPUTE_PROCESS = re.compile(
+    r"Process ID +: (\d+)\n +Type +: \S*C\S*\n +Name +: (.*)\n +Used GPU Memory +: (\S+)"
+)
+
+
+def read_t_limit():
     out = run_cmd(["nvidia-smi", "-q", "-d", "TEMPERATURE"])
     match = re.search(r"GPU T\.Limit Temp\s*:\s*(\d+)", out)
     return int(match.group(1)) if match else None
 
 
-def smi_gpu():
+def read_gpu():
+    """Returns (gpu, bytes allocated by compute processes). Reports the first GPU."""
     gpu = {**NO_GPU, "processes": []}
-    out = run_cmd(
-        [
-            "nvidia-smi",
-            "--query-gpu=name,driver_version,utilization.gpu,temperature.gpu,power.draw,clocks.gr,pstate",
-            "--format=csv,noheader,nounits",
-        ]
-    )
+    out = gpu_loop.read()
     if out:
         parts = [p.strip() for p in out.splitlines()[0].split(",")]
         if len(parts) < 7:
@@ -223,200 +278,22 @@ def smi_gpu():
         gpu["pstate"] = parts[6]
 
     allocated = 0
-    out = run_cmd(
-        [
-            "nvidia-smi",
-            "--query-compute-apps=pid,process_name,used_gpu_memory",
-            "--format=csv,noheader,nounits",
-        ]
-    )
-    for line in out.splitlines():
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) < 3 or not parts[0].isdigit():
-            continue
-        pid, memory_mib = int(parts[0]), int(to_float(parts[2]))
+    out = process_loop.read()
+    if out and "Processes" not in out:
+        raise ValueError(out)
+    for pid, name, memory in COMPUTE_PROCESS.findall(out):
+        pid, name, memory_mib = int(pid), name.strip(), int(to_float(memory))
         allocated += memory_mib * MIB
-        gpu["processes"].append(gpu_process(pid, parts[1], memory_mib))
+        cmdline = read_file(f"/proc/{pid}/cmdline").replace("\x00", " ").strip()
+        gpu["processes"].append(
+            {
+                "pid": pid,
+                "name": name,
+                "memoryMiB": memory_mib,
+                "cmdline": (cmdline or name)[:220],
+            }
+        )
     return gpu, allocated
-
-
-class NvmlProcess(ctypes.Structure):
-    """nvmlProcessInfo_v2_t, which nvmlDeviceGetComputeRunningProcesses_v3 fills in."""
-
-    _fields_ = [
-        ("pid", ctypes.c_uint),
-        ("usedGpuMemory", ctypes.c_ulonglong),
-        ("gpuInstanceId", ctypes.c_uint),
-        ("computeInstanceId", ctypes.c_uint),
-    ]
-
-
-class NvmlFieldValue(ctypes.Structure):
-    _fields_ = [
-        ("fieldId", ctypes.c_uint),
-        ("scopeId", ctypes.c_uint),
-        ("timestamp", ctypes.c_longlong),
-        ("latencyUsec", ctypes.c_longlong),
-        ("valueType", ctypes.c_uint),
-        ("nvmlReturn", ctypes.c_uint),
-        ("value", ctypes.c_uint * 2),  # an 8-byte union; unsigned ints use the first half
-    ]
-
-
-class NvmlMargin(ctypes.Structure):
-    _fields_ = [("version", ctypes.c_uint), ("marginTemperature", ctypes.c_int)]
-
-
-class Nvml:
-    """The values nvidia-smi prints, read from the driver library it uses, without starting a process.
-
-    Raises OSError or AttributeError when the library cannot be used. Requiring
-    nvmlDeviceGetMarginTemperature also rules out the 535 drivers whose process struct differs.
-    """
-
-    CALLS = (
-        "nvmlInit_v2",
-        "nvmlShutdown",
-        "nvmlSystemGetDriverVersion",
-        "nvmlSystemGetProcessName",
-        "nvmlDeviceGetCount_v2",
-        "nvmlDeviceGetHandleByIndex_v2",
-        "nvmlDeviceGetName",
-        "nvmlDeviceGetUtilizationRates",
-        "nvmlDeviceGetTemperature",
-        "nvmlDeviceGetFieldValues",
-        "nvmlDeviceGetPowerUsage",
-        "nvmlDeviceGetClockInfo",
-        "nvmlDeviceGetPerformanceState",
-        "nvmlDeviceGetMarginTemperature",
-        "nvmlDeviceGetComputeRunningProcesses_v3",
-    )
-    NOT_SUPPORTED = 3
-    INSUFFICIENT_SIZE = 7
-    POWER_AVERAGE = 185  # what nvidia-smi calls power.draw on GPUs that have it
-    PSTATE_UNKNOWN = 32
-    NO_VALUE = 2**64 - 1
-
-    def __init__(self):
-        lib = ctypes.CDLL("libnvidia-ml.so.1")
-        self.calls = {name: getattr(lib, name) for name in self.CALLS}
-        self.call("nvmlInit_v2")
-        try:
-            self.devices = []
-            for index in range(self.uint("nvmlDeviceGetCount_v2")):
-                self.devices.append(ctypes.c_void_p())
-                self.call("nvmlDeviceGetHandleByIndex_v2", index, ctypes.byref(self.devices[index]))
-            if not self.devices:
-                raise OSError("no GPU")
-            self.name = self.text("nvmlDeviceGetName", self.devices[0])
-            self.driver = self.text("nvmlSystemGetDriverVersion")
-        except OSError:
-            self.close()
-            raise
-
-    def close(self):
-        self.calls["nvmlShutdown"]()
-
-    def call(self, name, *args):
-        """Returns whether the GPU supports the query. Any other failure means the session is broken."""
-        code = self.calls[name](*args)
-        if code not in (0, self.NOT_SUPPORTED):
-            raise OSError(f"{name}: error {code}")
-        return code == 0
-
-    def text(self, name, *args):
-        buf = ctypes.create_string_buffer(1024)
-        self.call(name, *args, buf, len(buf))
-        return buf.value.decode(errors="replace")
-
-    def uint(self, name, *args, default=0):
-        value = ctypes.c_uint()
-        return value.value if self.call(name, *args, ctypes.byref(value)) else default
-
-    def power_mw(self):
-        field = NvmlFieldValue(fieldId=self.POWER_AVERAGE)
-        if self.call("nvmlDeviceGetFieldValues", self.devices[0], 1, ctypes.byref(field)) and field.nvmlReturn == 0:
-            return field.value[0]
-        return self.uint("nvmlDeviceGetPowerUsage", self.devices[0])
-
-    def t_limit(self):
-        margin = NvmlMargin(version=ctypes.sizeof(NvmlMargin) | 1 << 24)
-        supported = self.call("nvmlDeviceGetMarginTemperature", self.devices[0], ctypes.byref(margin))
-        # Below zero is reported as unknown, as smi_t_limit does.
-        return margin.marginTemperature if supported and margin.marginTemperature >= 0 else None
-
-    def processes(self, device):
-        size = 32
-        for _ in range(4):  # the list can grow between calls
-            rows, count = (NvmlProcess * size)(), ctypes.c_uint(size)
-            code = self.calls["nvmlDeviceGetComputeRunningProcesses_v3"](device, ctypes.byref(count), rows)
-            if code == 0:
-                return rows[: count.value]
-            if code == self.NOT_SUPPORTED:
-                return []
-            if code != self.INSUFFICIENT_SIZE:
-                break
-            size = count.value + 32
-        raise OSError(f"compute processes: error {code}")
-
-    def process_name(self, pid):
-        try:
-            return self.text("nvmlSystemGetProcessName", pid)
-        except OSError:
-            return "[Not Found]"  # it has usually just ended
-
-    def gpu(self):
-        device = self.devices[0]
-        utilization = (ctypes.c_uint * 2)()  # GPU, memory
-        self.call("nvmlDeviceGetUtilizationRates", device, utilization)
-        pstate = self.uint("nvmlDeviceGetPerformanceState", device, default=self.PSTATE_UNKNOWN)
-        processes = []
-        for row in (row for each in self.devices for row in self.processes(each)):
-            memory = 0 if row.usedGpuMemory == self.NO_VALUE else row.usedGpuMemory // MIB
-            processes.append(gpu_process(row.pid, self.process_name(row.pid), memory))
-        gpu = {
-            **NO_GPU,
-            "name": self.name,
-            "driver": self.driver,
-            "utilPct": float(utilization[0]),
-            "tempC": float(self.uint("nvmlDeviceGetTemperature", device, 0)),
-            "powerW": round(self.power_mw() / 1000, 2),
-            "clockGrMhz": float(self.uint("nvmlDeviceGetClockInfo", device, 0)),
-            "pstate": f"P{pstate}" if pstate != self.PSTATE_UNKNOWN else "[N/A]",
-            "processes": processes,
-        }
-        return gpu, sum(p["memoryMiB"] for p in processes) * MIB
-
-
-nvml = None  # the open session
-nvml_retry_at = 0.0
-nvml_lock = threading.Lock()
-
-
-def with_nvml(read, fallback):
-    """read(session), or fallback() while the driver library is missing or failing."""
-    global nvml, nvml_retry_at
-    # One caller at a time, so a session is never opened twice or closed under a running call.
-    with nvml_lock:
-        if time.monotonic() >= nvml_retry_at:
-            try:
-                nvml = nvml or Nvml()
-                return read(nvml)
-            except (OSError, AttributeError):
-                if nvml:
-                    nvml.close()
-                nvml = None
-                nvml_retry_at = time.monotonic() + NVML_RETRY_SEC
-    return fallback()
-
-
-def read_t_limit():
-    return with_nvml(Nvml.t_limit, smi_t_limit)
-
-
-def read_gpu():
-    """Returns (gpu, bytes allocated by compute processes). Reports the first GPU."""
-    return with_nvml(Nvml.gpu, smi_gpu)
 
 
 # --- Thermals and fans -----------------------------------------------------
@@ -745,5 +622,3 @@ if __name__ == "__main__":
     finally:
         for proc in list(running):
             proc.kill()
-    # Skips the driver library's own exit code, which can wait forever on a hung call.
-    os._exit(0)
