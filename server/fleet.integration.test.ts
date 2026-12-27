@@ -443,8 +443,10 @@ test(
   TEST_TIMEOUT_MS
 );
 
-/** What `seq 1 <last>` prints through a terminal. */
+/** What `seq -f %.0f 1 <last>` prints through a terminal. */
 const seqOutput = (last: number) => Array.from({ length: last }, (_, i) => `${i + 1}\r\n`).join("");
+/** A macOS terminal sometimes repeats the carriage return before a line feed. */
+const withoutRepeatedReturns = (text: string) => text.replaceAll("\r\r\n", "\r\n");
 
 /** Collects a terminal's output without acknowledging it. */
 function readTerminal(socket: WebSocket) {
@@ -464,14 +466,14 @@ test(
   "a terminal tab that stops responding gets little, holds up nothing, and is sent the end",
   async () => {
     const last = 3_000_000; // 25 MB: more than the server's socket queue holds
-    const fleet = await startFleet(1, "ring", 1500, `seq 1 ${last}`);
+    const fleet = await startFleet(1, "ring", 1500, `seq -f %.0f 1 ${last}`);
     const socket = fleet.terminal(true);
     const terminal = readTerminal(socket);
     try {
       await until("the command to end without acknowledgements", async () => terminal.exitCode !== undefined);
       expect(terminal.exitCode).toBe(0);
       expect(terminal.text.length).toBeLessThan(2 * 1024 * 1024);
-      const end = terminal.text.slice(-1024 * 1024);
+      const end = withoutRepeatedReturns(terminal.text).slice(-1024 * 1024);
       expect(seqOutput(last).endsWith(end)).toBe(true);
     } finally {
       socket.close();
@@ -484,13 +486,13 @@ test(
   "a terminal client that never acknowledges still gets all output",
   async () => {
     const last = 200_000; // 1.5 MB: far above the window, well within the socket queue
-    const fleet = await startFleet(1, "ring", 1500, `seq 1 ${last}`);
+    const fleet = await startFleet(1, "ring", 1500, `seq -f %.0f 1 ${last}`);
     const socket = fleet.terminal(false);
     const terminal = readTerminal(socket);
     try {
       await until("the end of the output", async () => terminal.exitCode !== undefined);
       expect(terminal.exitCode).toBe(0);
-      expect(terminal.text === seqOutput(last)).toBe(true);
+      expect(withoutRepeatedReturns(terminal.text) === seqOutput(last)).toBe(true);
     } finally {
       socket.close();
     }
