@@ -32,15 +32,15 @@ interface ChartSpec {
   unit: string;
   /** Lower bound for the top of the axis; the chart grows past it if the data does. */
   max?: number;
-  value: (point: HistoryPoint) => number;
+  value: (point: HistoryPoint) => number | null;
 }
 
 function chartSpecs(memoryTotalGiB: number): ChartSpec[] {
   return [
-    { title: "GPU UTILIZATION (%)", unit: "%", max: 100, value: (p) => p.gpuUtil },
-    { title: "GPU POWER DRAW (W)", unit: "W", max: 70, value: (p) => p.gpuPowerW },
+    { title: "GPU UTILIZATION (%)", unit: "%", max: 100, value: (p) => (p.gpuMissing ? null : p.gpuUtil) },
+    { title: "GPU POWER DRAW (W)", unit: "W", max: 70, value: (p) => (p.gpuMissing ? null : p.gpuPowerW) },
     { title: "FABRIC RX + TX PER NODE (MiB/s)", unit: " MiB/s", value: (p) => p.fabricBps / MIB },
-    { title: "GPU DIE TEMPERATURE (°C)", unit: "°C", max: 95, value: (p) => p.gpuTempC },
+    { title: "GPU DIE TEMPERATURE (°C)", unit: "°C", max: 95, value: (p) => (p.gpuMissing ? null : p.gpuTempC) },
     { title: "CPU UTILIZATION (%)", unit: "%", max: 100, value: (p) => p.cpuUtil },
     { title: "MEMORY IN USE (GiB)", unit: " GiB", max: memoryTotalGiB, value: (p) => p.memUsedGb },
   ];

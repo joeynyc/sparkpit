@@ -18,7 +18,8 @@ interface ChartSeries {
 
 interface ChartProps {
   series: ChartSeries[];
-  value: (point: HistoryPoint) => number;
+  /** Null when the point carries no measurement of this value. */
+  value: (point: HistoryPoint) => number | null;
   max?: number;
   unit: string;
   height: number;
@@ -46,7 +47,7 @@ export function TelemetryChart({ series, value, max, unit, height }: ChartProps)
 
     let peak = Math.max(1, max ?? 0);
     for (const { points } of series) {
-      for (const point of points) if (point.ts >= start) peak = Math.max(peak, value(point));
+      for (const point of points) if (point.ts >= start) peak = Math.max(peak, value(point) ?? 0);
     }
     ctx.font = '10px "IBM Plex Mono", monospace';
     const padLeft = Math.ceil(ctx.measureText(`${peak.toFixed(1)}${unit}`).width) + 10;
@@ -90,11 +91,12 @@ export function TelemetryChart({ series, value, max, unit, height }: ChartProps)
         dots.arc(x, y, 2, 0, Math.PI * 2);
       };
       for (const point of points) {
-        if (point.ts < start) continue;
+        const sample = value(point);
+        if (point.ts < start || sample === null) continue;
         const gap = point.ts - prevTs > GAP_MS;
         if (gap) endRun();
         x = padLeft + (spanMs > 0 ? (point.ts - start) / spanMs : 1) * plotW;
-        y = padTop + (1 - Math.min(peak, Math.max(0, value(point))) / peak) * plotH;
+        y = padTop + (1 - Math.min(peak, Math.max(0, sample)) / peak) * plotH;
         if (gap) line.moveTo(x, y);
         else line.lineTo(x, y);
         run = gap ? 1 : run + 1;
@@ -119,13 +121,16 @@ export function TelemetryChart({ series, value, max, unit, height }: ChartProps)
   return (
     <>
       <div className="legend-row chart-legend">
-        {series.map(({ id, label, color, points, connected }) => (
-          <span key={id}>
-            <i className="legend-dot" style={{ background: color }} />
-            {label} ({id}) · {points.length ? `${value(points[points.length - 1]).toFixed(1)}${unit}` : "No data"}
-            {!connected && " · Offline"}
-          </span>
-        ))}
+        {series.map(({ id, label, color, points, connected }) => {
+          const latest = points.length ? value(points[points.length - 1]) : null;
+          return (
+            <span key={id}>
+              <i className="legend-dot" style={{ background: color }} />
+              {label} ({id}) · {latest === null ? "No data" : `${latest.toFixed(1)}${unit}`}
+              {!connected && " · Offline"}
+            </span>
+          );
+        })}
       </div>
       <canvas
         ref={canvasRef}

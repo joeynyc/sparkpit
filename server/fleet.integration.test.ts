@@ -274,6 +274,39 @@ test(
 );
 
 test(
+  "readings that are not current raise an alert that clears when they recover",
+  async () => {
+    const fleet = await startFleet(1, "ring");
+    const staleFile = path.join(fleet.stateDir, `stale-${fleet.hosts[0]}`);
+    const staleAlert = (state: FleetStatePayload) => state.alerts.find((alert) => alert.kind === "stale");
+    const healthy = await fleet.state();
+    expect(staleAlert(healthy)).toBeUndefined();
+    expect(healthy.history["spark-0"].some((point) => point.gpuMissing)).toBe(false);
+
+    writeFileSync(staleFile, JSON.stringify({ gpu: null, containers: 12 }));
+    const stale = await until("the stale alert", async () => {
+      const state = await fleet.state();
+      return staleAlert(state) && state;
+    });
+    expect(staleAlert(stale)).toMatchObject({
+      severity: "warn",
+      nodeId: "spark-0",
+      detail: "GPU: no data yet · Containers: 12 s old",
+    });
+    expect(stale.nodes["spark-0"].connected).toBe(true);
+    expect(stale.history["spark-0"].at(-1)?.gpuMissing).toBe(true);
+
+    rmSync(staleFile);
+    const recovered = await until("the alert to clear", async () => {
+      const state = await fleet.state();
+      return !staleAlert(state) && state;
+    });
+    expect(recovered.nodes["spark-0"].stale).toEqual({});
+  },
+  TEST_TIMEOUT_MS
+);
+
+test(
   "does not emit unchanged quarter-second ticks at a slower simulator cadence",
   async () => {
     const fleet = await startFleet(1, "ring", 1500);

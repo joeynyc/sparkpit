@@ -11,7 +11,7 @@ SparkPit runs on a Mac or Linux computer and reaches each Spark over SSH. Nothin
 - **Watch every Spark live.** GPU load, power draw, temperature, fan speed, CPU use per core and the processes using GPU memory, updated once a second.
 - **See where memory goes.** GPU allocations, programs, file cache and swap on each Spark.
 - **Check the links between Sparks.** Each high-speed link shows whether it is up, its speed, how much data is flowing each way and its latency.
-- **Get warned early.** Alerts appear when a disk is nearly full, a GPU runs hot, memory is nearly used up or a Spark stops responding.
+- **Get warned early.** Alerts appear when a disk is nearly full, a GPU runs hot, memory is nearly used up, a Spark stops responding or a reading stops updating.
 - **Manage Docker containers.** List the containers on every Spark, read their logs, and start, stop or restart them.
 - **Compare Sparks over time.** Charts cover the last five minutes of GPU load, power, temperature, CPU, memory and link traffic, with one line per Spark.
 - **Run commands.** Send one command to some or all Sparks and read each result side by side, or open a terminal on any Spark.

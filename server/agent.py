@@ -3,6 +3,9 @@
 Streamed to each node over SSH and run by the system python3 (stdlib only, no
 install step). Prints one JSON object per second on stdout, matching the
 NodeTelemetry type in shared/types.ts, and exits when stdout closes.
+
+Commands run on background threads (see Source), so one that is slow or hung
+delays a sample by GRACE_SEC at most.
 """
 
 import glob
@@ -13,9 +16,12 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 INTERVAL_SEC = 1.0
+GRACE_SEC = 0.25  # longest a sample waits for the commands it started
+CMD_TIMEOUT_SEC = 2.5
 SLOW_EVERY = 4  # ticks between docker / ss / ps refreshes
 TOPOLOGY_EVERY = 15  # ticks between interface re-detection
 TOP_PROCESSES = 8
@@ -44,14 +50,69 @@ def to_float(text):
         return 0.0
 
 
-def run_cmd(cmd, timeout=2.5):
+running = set()  # commands in flight, killed when the agent exits
+
+
+def run_cmd(cmd):
+    """Output of a command, or "" if it is not installed. Raises if it times out."""
     try:
-        result = subprocess.run(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=timeout
-        )
-        return result.stdout.strip()
-    except (OSError, subprocess.SubprocessError):
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    except FileNotFoundError:
         return ""
+    # Leaving this block waits for the child, however long the kernel takes to end it.
+    with proc:
+        running.add(proc)
+        try:
+            return proc.communicate(timeout=CMD_TIMEOUT_SEC)[0].strip()
+        finally:
+            proc.kill()  # does nothing once the command has ended
+            running.discard(proc)
+
+
+class Source:
+    """A value read on a background thread; keeps the last good one while reads fail or hang."""
+
+    def __init__(self, read, initial, every):
+        self.read = read
+        self.value = initial
+        self.every = every  # ticks between reads
+        # One failed or timed-out read is tolerated before the value counts as stale.
+        self.max_age = 2 * every * INTERVAL_SEC + CMD_TIMEOUT_SEC
+        self.read_at = None  # when the read that produced `value` started
+        self.thread = None
+
+    def refresh(self, tick):
+        """Starts a read if one is due and the previous one has ended. Returns whether it did."""
+        if tick % self.every != 0 or (self.thread and self.thread.is_alive()):
+            return False
+        thread = threading.Thread(target=self._run, daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:
+            return False  # the node is out of threads; try again when next due
+        self.thread = thread
+        return True
+
+    def _run(self):
+        started = time.monotonic()
+        try:
+            self.value = self.read()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return
+        self.read_at = started
+
+
+def stale_sources(sources):
+    """{name: age in seconds, or None if never read} for the values that are not current."""
+    now = time.monotonic()
+    stale = {}
+    for name, source in sources.items():
+        read_at = source.read_at
+        if read_at is None:
+            stale[name] = None
+        elif now - read_at > source.max_age:
+            stale[name] = round(now - read_at)
+    return stale
 
 
 # --- CPU -------------------------------------------------------------------
@@ -115,25 +176,28 @@ def read_memory():
 # --- GPU -------------------------------------------------------------------
 
 
+NO_GPU = {
+    "name": "GPU",
+    "driver": "",
+    "utilPct": 0.0,
+    "tempC": 0.0,
+    "tLimitMarginC": None,  # filled in from read_t_limit
+    "powerW": 0.0,
+    "clockGrMhz": 0.0,
+    "pstate": "",
+    "processes": [],
+}
+
+
 def read_t_limit():
     out = run_cmd(["nvidia-smi", "-q", "-d", "TEMPERATURE"])
     match = re.search(r"GPU T\.Limit Temp\s*:\s*(\d+)", out)
     return int(match.group(1)) if match else None
 
 
-def read_gpu(t_limit):
+def read_gpu():
     """Returns (gpu, bytes allocated by compute processes). Reports the first GPU."""
-    gpu = {
-        "name": "GPU",
-        "driver": "",
-        "utilPct": 0.0,
-        "tempC": 0.0,
-        "tLimitMarginC": t_limit,
-        "powerW": 0.0,
-        "clockGrMhz": 0.0,
-        "pstate": "",
-        "processes": [],
-    }
+    gpu = {**NO_GPU, "processes": []}
     out = run_cmd(
         [
             "nvidia-smi",
@@ -141,8 +205,10 @@ def read_gpu(t_limit):
             "--format=csv,noheader,nounits",
         ]
     )
-    parts = [p.strip() for p in out.splitlines()[0].split(",")] if out else []
-    if len(parts) >= 7:
+    if out:
+        parts = [p.strip() for p in out.splitlines()[0].split(",")]
+        if len(parts) < 7:
+            raise ValueError(out)  # an error message, such as a driver version mismatch
         gpu["name"], gpu["driver"] = parts[0], parts[1]
         gpu["utilPct"] = to_float(parts[2])
         gpu["tempC"] = to_float(parts[3])
@@ -437,26 +503,31 @@ def main():
     prev_net = {}
     prev_sectors = None
     prev_ts = None
-    roles, addrs = [], {}
-    t_limit = None
-    containers, ports, top = [], [], []
+    sources = {
+        "gpu": Source(read_gpu, (NO_GPU, 0), 1),
+        "tLimit": Source(read_t_limit, None, TOPOLOGY_EVERY),
+        "interfaces": Source(classify_interfaces, ([], {}), TOPOLOGY_EVERY),
+        "containers": Source(read_containers, [], SLOW_EVERY),
+        "ports": Source(read_listening_ports, [], SLOW_EVERY),
+        "topProcesses": Source(read_top_processes, [], SLOW_EVERY),
+    }
     tick = 0
 
     while True:
-        now = time.time()
+        tick_start = time.monotonic()
+        started = [source for source in sources.values() if source.refresh(tick)]
+        for source in started:
+            source.thread.join(max(0.0, tick_start + GRACE_SEC - time.monotonic()))
+        # Before the values: a read ending in between must not pass off the old value as current.
+        stale = stale_sources(sources)
+
+        now = time.monotonic()
         elapsed = now - prev_ts if prev_ts else 0.0
         prev_ts = now
 
-        if tick % TOPOLOGY_EVERY == 0:
-            roles, addrs = classify_interfaces()
-            t_limit = read_t_limit()
-        if tick % SLOW_EVERY == 0:
-            containers = read_containers()
-            ports = read_listening_ports()
-            top = read_top_processes()
-
         cpu_times = read_cpu_times()
-        gpu, gpu_allocated = read_gpu(t_limit)
+        gpu, gpu_allocated = sources["gpu"].value
+        roles, addrs = sources["interfaces"].value
         memory = read_memory()
         memory["gpuAllocatedBytes"] = gpu_allocated
         thermals, fans = read_hwmon(gpu["tempC"])
@@ -469,21 +540,23 @@ def main():
             "loadAvg": [to_float(x) for x in load],
             "cpu": cpu_usage(prev_cpu, cpu_times),
             "memory": memory,
-            "gpu": gpu,
+            "gpu": {**gpu, "tLimitMarginC": sources["tLimit"].value},
             "thermals": thermals,
             "fansRpm": fans,
             "disk": disk,
             "interfaces": read_interfaces(roles, addrs, prev_net, elapsed),
-            "containers": containers,
-            "topProcesses": top,
-            "ports": ports,
+            "containers": sources["containers"].value,
+            "topProcesses": sources["topProcesses"].value,
+            "ports": sources["ports"].value,
         }
+        if stale:
+            payload["stale"] = stale
         prev_cpu = cpu_times
 
         sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
         sys.stdout.flush()
         tick += 1
-        time.sleep(max(0.1, INTERVAL_SEC - (time.time() - now)))
+        time.sleep(max(0.1, INTERVAL_SEC - (time.monotonic() - tick_start)))
 
 
 if __name__ == "__main__":
@@ -492,3 +565,6 @@ if __name__ == "__main__":
     except (BrokenPipeError, KeyboardInterrupt):
         # The control plane disconnected; nothing left to report to.
         pass
+    finally:
+        for proc in list(running):
+            proc.kill()

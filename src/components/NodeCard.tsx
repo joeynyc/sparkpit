@@ -65,7 +65,7 @@ function GpuLoad({ node, history }: Pick<NodeCardProps, "node" | "history">) {
         <span className="mono gpu-clock">{gpu.clockGrMhz.toFixed(0)} MHz</span>
         <span className="mono gpu-temp" style={{ color: tempColor(gpu.tempC) }}>{gpu.tempC.toFixed(0)}°C</span>
       </div>
-      <Sparkline values={history.map((h) => h.gpuUtil)} max={100} color={node.accent} height={54} unit="%" />
+      <Sparkline values={history.flatMap((h) => (h.gpuMissing ? [] : [h.gpuUtil]))} max={100} color={node.accent} height={54} unit="%" />
       <div className="sub-stats-row">
         <div>
           <div className="mini-stat-label">GPU ALLOC</div>
@@ -97,7 +97,7 @@ function GpuPower({ node, history }: Pick<NodeCardProps, "node" | "history">) {
           <span className="readout-unit">W</span>
         </span>
       </div>
-      <Sparkline values={history.map((h) => h.gpuPowerW)} max={65} color="#f59e0b" height={54} unit="W" />
+      <Sparkline values={history.flatMap((h) => (h.gpuMissing ? [] : [h.gpuPowerW]))} max={65} color="#f59e0b" height={54} unit="W" />
       <div className="sub-stats-row two">
         <div>
           <div className="mini-stat-label">LAN RX / TX</div>
