@@ -1,6 +1,6 @@
 import { isIPv4 } from "node:net";
 import { DISK_CRITICAL_PCT, DISK_WARN_PCT } from "../shared/disk";
-import { HISTORY_LIMIT } from "../shared/fleet-state";
+import { expiredPoints } from "../shared/fleet-state";
 import type {
   AlertItem,
   ExecResult,
@@ -305,11 +305,16 @@ export class FleetCollector {
     this.pendingPoints[id].push(point);
     const history = this.history[id];
     history.push(point);
-    if (history.length > HISTORY_LIMIT) history.splice(0, history.length - HISTORY_LIMIT);
+    const expired = expiredPoints(history);
+    if (expired > 0) history.splice(0, expired);
 
     if (this.initialProbePending && NODE_IDS.every((key) => this.nodes[key].connected)) {
       this.initialProbePending = false;
-      this.runFabricProbe(NODE_IDS[0], NODE_IDS[1]).catch((err) => console.warn("Initial fabric probe failed:", err));
+      this.runFabricProbe(NODE_IDS[0], NODE_IDS[1]).catch(async (err) => {
+        // Ctrl-C also ends the ssh running the probe, and that can be noticed before the quit itself.
+        await Bun.sleep(TICK_MS);
+        if (!this.stopped) console.warn("Initial fabric probe failed:", err);
+      });
     }
   }
 

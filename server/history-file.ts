@@ -1,11 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
-import { HISTORY_LIMIT } from "../shared/fleet-state";
+import { HISTORY_LIMIT, HISTORY_WINDOW_MS } from "../shared/fleet-state";
 import type { HistoryPoint, NodeConfig, NodeId } from "../shared/types";
 
 /** Raise when the meaning of a HistoryPoint field changes; other versions are ignored. */
 const VERSION = 1;
-const WINDOW_MS = HISTORY_LIMIT * 1000;
 /** Eight Sparks fill about 0.3 MB, so a larger file is not ours. */
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const FIELDS = [
@@ -36,7 +35,9 @@ export async function saveHistory(
   const partial = `${file}.tmp`;
   try {
     await fs.promises.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-    await fs.promises.writeFile(partial, JSON.stringify(saved), { mode: 0o600 });
+    // A leftover may be a link, or readable by others: never write through it.
+    await fs.promises.rm(partial, { force: true });
+    await fs.promises.writeFile(partial, JSON.stringify(saved), { mode: 0o600, flag: "wx" });
     // A reader, or a crash halfway, sees the old file or the new one, never part of one.
     await fs.promises.rename(partial, file);
   } catch (err) {
@@ -71,7 +72,10 @@ function usablePoints(points: HistoryPoint[], now: number): HistoryPoint[] {
   for (let i = points.length - 1; i >= 0 && usable.length < HISTORY_LIMIT; i--) {
     const point = points[i];
     if (!FIELDS.every((field) => Number.isFinite(point[field]))) continue;
-    if (point.ts > next || point.ts <= now - WINDOW_MS) continue;
+    if (point.ts > next || point.ts <= now - HISTORY_WINDOW_MS) continue;
+    // Older than the point before it, which itself is in order: a clock that jumped back for one sample.
+    const previous = points[i - 1];
+    if (previous && previous.ts > point.ts && previous.ts <= next) continue;
     usable.push(point);
     next = point.ts;
   }

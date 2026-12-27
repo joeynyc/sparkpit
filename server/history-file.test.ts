@@ -60,6 +60,34 @@ test("after the clock was set back, keeps only points that are in order and not 
   });
 });
 
+test("a clock that is wrong for one point costs only that point", async () => {
+  const good = [50_000, 40_000, 30_000, 20_000, 10_000].map((age) => point(NOW - age));
+  for (const wrong of [NOW - 290_000, NOW - 45_000, NOW + 90_000]) {
+    for (let at = 1; at <= good.length; at++) {
+      await saveHistory(file, NODES, { "spark-0": [...good.slice(0, at), point(wrong), ...good.slice(at)], "spark-1": [] });
+      const { "spark-0": restored } = loadHistory(file, NODES, NOW);
+      // Between its neighbours in time, the odd one is indistinguishable from a real sample.
+      expect(restored.filter((p) => p.ts !== wrong)).toEqual(good);
+    }
+  }
+});
+
+test("a leftover temporary file is replaced, never written through", async () => {
+  const victim = path.join(dir, "victim");
+  const partial = `${file}.tmp`;
+  fs.mkdirSync(path.dirname(file));
+  fs.writeFileSync(victim, "untouched");
+  fs.symlinkSync(victim, partial);
+  await saveHistory(file, NODES, EMPTY);
+  expect(fs.readFileSync(victim, "utf8")).toBe("untouched");
+  expect(fs.lstatSync(file).isFile()).toBe(true);
+
+  fs.writeFileSync(partial, "left over");
+  fs.chmodSync(partial, 0o666);
+  await saveHistory(file, NODES, EMPTY);
+  expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+});
+
 test("a missing, damaged, foreign, old or huge file counts as empty", async () => {
   expect(loadHistory(file, NODES, NOW)).toEqual(EMPTY);
   await saveHistory(file, NODES, { "spark-0": [point(NOW)], "spark-1": [] });
