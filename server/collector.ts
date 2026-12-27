@@ -22,7 +22,7 @@ import { NODES, NODE_IDS } from "./config";
 import { planProbe, probeCommand, ProbeError, probeResult } from "./fabric-probe";
 import { sampleLocalHost } from "./local-host";
 import { redactSecrets } from "./redact";
-import { readCapped, runSsh, sshCommandArgs } from "./ssh";
+import { readCapped, retireSharedConnection, runSsh, sshCommandArgs } from "./ssh";
 
 const AGENT_SOURCE = new URL("./agent.py", import.meta.url);
 const PLAIN_AGENT_COMMAND = "python3 -u -";
@@ -30,6 +30,12 @@ const AGENT_COMMAND = `${PLAIN_AGENT_COMMAND} deflate`;
 const TICK_MS = 250;
 const LOCAL_HOST_SAMPLE_INTERVAL_MS = 1000;
 const RECONNECT_DELAY_MS = 2500;
+/** A stream that kept reporting this long was healthy, so it is reopened without the delay. */
+const HEALTHY_STREAM_MS = 10_000;
+/** The clock moved this far between two checks: this computer slept, and its connections are presumed dead. */
+const SLEEP_GAP_MS = 10_000;
+/** After a sleep, commands wait this long for their node to report again before they are tried anyway. */
+const COMMAND_HOLD_MS = 10_000;
 const HOST_PING_INTERVAL_MS = 8000;
 const MAX_CONCURRENT_EXECS_PER_NODE = 4;
 const MAX_STREAM_STDERR_BYTES = 4096;
@@ -51,7 +57,7 @@ const GIB = 1024 ** 3;
 // macOS ping takes -W in milliseconds, Linux in seconds.
 const PING_TIMEOUT_ARGS = process.platform === "darwin" ? ["-W", "1000"] : ["-W", "1"];
 
-/** Thrown when a node already has the maximum number of commands in flight. */
+/** Thrown when a node cannot take a command now. The command was not run. */
 export class FleetBusyError extends Error {}
 
 function perNode<T>(make: (id: NodeId) => T): Record<NodeId, T> {
@@ -151,6 +157,17 @@ export class FleetCollector {
   /** Pings started per node; only the newest one's result counts. */
   private pingRuns = perNode(() => 0);
   private streams = new Map<NodeId, Bun.Subprocess>();
+  /** Raised to replace a node's stream: older loops end, and what they still read is dropped. */
+  private streamRuns = perNode(() => 0);
+  /** Nodes whose stream was ended by a sleep and is not reopened yet. */
+  private replacing = new Set<NodeId>();
+  // On the monotonic clock, so that setting the time cannot shorten a retry delay. It may stop
+  // during sleep, which only makes a stream look shorter than it was.
+  private streamStartedAt = perNode(() => 0);
+  private lastSampleAt = perNode(() => 0);
+  /** Commands wait on these after a sleep; see COMMAND_HOLD_MS. */
+  private holds = new Map<NodeId, { promise: Promise<void>; resolve: () => void }>();
+  private lastCheckAt = Date.now();
   private timers: Timer[] = [];
   private probes: FabricProbeResult[] = [];
   private initialProbePending = NODE_IDS.length === 2;
@@ -195,6 +212,7 @@ export class FleetCollector {
    * Emits accumulated changes before a new client receives its snapshot.
    */
   flush(): void {
+    this.checkForSleep();
     const hasPoints = Object.values(this.pendingPoints).some((points) => points.length > 0);
     if (!hasPoints && this.dirtyNodes.size === 0 && !this.localHostChanged && !this.probesChanged) return;
 
@@ -235,10 +253,62 @@ export class FleetCollector {
     };
   }
 
-  /** Runs the agent on a node for as long as the collector lives, reconnecting on failure. */
+  /**
+   * Reconnects every node after this computer slept, because ssh takes up to 15 s to notice a dead
+   * connection. Only the wall clock is sure to jump: the monotonic one may stop during sleep. If
+   * the clock was set forward instead, the cost is one reconnect; backward does nothing.
+   */
+  private checkForSleep(): void {
+    const now = Date.now();
+    const slept = now - this.lastCheckAt > SLEEP_GAP_MS;
+    this.lastCheckAt = now;
+    if (slept) for (const id of NODE_IDS) void this.replaceStream(id);
+  }
+
+  private async replaceStream(id: NodeId): Promise<void> {
+    this.streamRuns[id]++;
+    this.markOffline(id, "Connection reset after a pause or clock change. Reconnecting...");
+    // SIGKILL, as in runSsh.
+    this.streams.get(id)?.kill("SIGKILL");
+    this.holdCommands(id);
+    if (this.replacing.has(id)) return;
+    this.replacing.add(id);
+    // Streams of one node never start closer together than this, however often the clock jumps.
+    const early = this.streamStartedAt[id] + RECONNECT_DELAY_MS - performance.now();
+    if (early > 0) await Bun.sleep(early);
+    await retireSharedConnection(NODES[id].sshHost);
+    this.replacing.delete(id);
+    void this.streamNode(id);
+  }
+
+  private holdCommands(id: NodeId): void {
+    this.releaseCommands(id);
+    const hold = Promise.withResolvers<void>();
+    this.holds.set(id, hold);
+    setTimeout(() => {
+      if (this.holds.get(id) === hold) this.releaseCommands(id);
+    }, COMMAND_HOLD_MS);
+  }
+
+  private releaseCommands(id: NodeId): void {
+    this.holds.get(id)?.resolve();
+    this.holds.delete(id);
+  }
+
+  private markOffline(id: NodeId, error: string): void {
+    const node = this.nodes[id];
+    if (!node.connected && node.error === error) return;
+    node.connected = false;
+    node.error = error;
+    this.dirtyNodes.add(id);
+  }
+
+  /** Runs the agent on a node until the collector stops or the stream is replaced, reconnecting on failure. */
   private async streamNode(id: NodeId): Promise<void> {
+    const run = this.streamRuns[id];
     let agentCommand = AGENT_COMMAND;
-    while (!this.stopped) {
+    while (!this.stopped && run === this.streamRuns[id]) {
+      this.streamStartedAt[id] = performance.now();
       // The script arrives on stdin, so it never appears in the node's process list.
       const proc = Bun.spawn(sshCommandArgs(NODES[id].sshHost, agentCommand), {
         stdin: new Blob([this.agentSource]),
@@ -256,27 +326,26 @@ export class FleetCollector {
         readCapped(proc.stderr, MAX_STREAM_STDERR_BYTES),
         proc.exited,
       ]);
-      if (this.stopped) return;
+      if (this.stopped || run !== this.streamRuns[id]) return;
 
       // Something else on the node may be writing to the same stdout. That breaks a compressed
       // stream but not plain lines, so the next connection uses those.
       agentCommand = unreadable ? PLAIN_AGENT_COMMAND : AGENT_COMMAND;
 
       const reason = unreadable || stderr.text.trim().split("\n").pop() || `exit code ${exitCode}`;
-      const error = `SSH stream ended (${reason}). Reconnecting...`;
-      if (this.nodes[id].connected || this.nodes[id].error !== error) {
-        this.nodes[id].connected = false;
-        this.nodes[id].error = error;
-        this.dirtyNodes.add(id);
-      }
-      await Bun.sleep(RECONNECT_DELAY_MS);
+      this.markOffline(id, `SSH stream ended (${reason}). Reconnecting...`);
+      const reportedFor = this.lastSampleAt[id] - this.streamStartedAt[id]; // negative without a sample
+      if (reportedFor < HEALTHY_STREAM_MS) await Bun.sleep(RECONNECT_DELAY_MS);
     }
   }
 
   private async consumeTelemetry(id: NodeId, stdout: ReadableStream<Uint8Array>): Promise<void> {
+    const run = this.streamRuns[id];
     let compressed = false;
     let pinged = false;
     for await (const lines of agentLines(stdout)) {
+      this.checkForSleep();
+      if (run !== this.streamRuns[id]) return; // read before the sleep, so no longer true
       for (const line of lines) {
         if (line === MARKER_LINE) {
           compressed = true;
@@ -333,6 +402,8 @@ export class FleetCollector {
       error: null,
     };
     this.nodes[id] = node;
+    this.lastSampleAt[id] = performance.now();
+    this.releaseCommands(id);
     this.dirtyNodes.add(id);
     for (const field of SLOW_FIELDS) this.slowJson[id][field] = JSON.stringify(node[field]);
 
@@ -435,6 +506,7 @@ export class FleetCollector {
 
   /** Callers validate `id`: it must be a configured node. */
   async execOnNode(id: NodeId, command: string, timeoutMs: number): Promise<ExecResult> {
+    this.checkForSleep();
     if (this.activeExecs[id] >= MAX_CONCURRENT_EXECS_PER_NODE) {
       throw new FleetBusyError(
         `${this.nodes[id].label} already has ${MAX_CONCURRENT_EXECS_PER_NODE} commands running`
@@ -443,6 +515,16 @@ export class FleetCollector {
     const { sshHost } = NODES[id];
     this.activeExecs[id]++;
     try {
+      const hold = this.holds.get(id);
+      if (hold) {
+        const run = this.streamRuns[id];
+        await hold.promise;
+        this.checkForSleep();
+        // Hours may have passed, so running it now could surprise.
+        if (run !== this.streamRuns[id]) {
+          throw new FleetBusyError(`${this.nodes[id].label} was still reconnecting at the next pause; the command was not run`);
+        }
+      }
       return { nodeId: id, sshHost, ...(await runSsh(sshHost, command, timeoutMs)) };
     } finally {
       this.activeExecs[id]--;

@@ -562,6 +562,8 @@ if (!TOPOLOGIES.includes(topology)) {
 } else if (index < 0 || index >= size) {
   console.error(`ssh: Could not resolve hostname ${host}: Name or service not known`);
   process.exitCode = 255;
+} else if (args.includes("-O")) {
+  process.exitCode = 0; // a request to the shared connection, and the demo has none
 } else if (offline()) {
   console.error(`ssh: connect to host ${host} port 22: Connection timed out`);
   process.exitCode = 1;

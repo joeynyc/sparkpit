@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { redactSecrets } from "./redact";
 import { assertSafeSshHost, readCapped, shellQuote, sshCommandArgs, withRemoteDeadline } from "./ssh";
 
@@ -47,6 +50,48 @@ describe("ssh host validation", () => {
     expect(args.slice(-3)).toEqual(["--", "spark-1", "uptime"]);
     expect(args.join(" ")).not.toContain("StrictHostKeyChecking");
   });
+});
+
+describe("retiring the shared connection", () => {
+  // In a child process, because Bun looks programs up in the PATH it was started with. It checks
+  // that `ssh` is the stand-in first, and the reserved `.invalid` name resolves nowhere.
+  async function retire(script: string): Promise<{ args: string[]; ms: number }> {
+    const bin = mkdtempSync(path.join(tmpdir(), "sparkpit-retire-"));
+    try {
+      const ssh = path.join(bin, "ssh");
+      writeFileSync(ssh, `#!/bin/sh\nprintf '%s\\n' "$@" > "$(dirname "$0")/args"\n${script}\n`);
+      chmodSync(ssh, 0o755);
+      const code = `
+        import { retireSharedConnection } from "./ssh";
+        if (Bun.which("ssh") !== ${JSON.stringify(ssh)}) throw new Error("ssh is not the stand-in");
+        const started = performance.now();
+        await retireSharedConnection("spark.invalid");
+        console.log(performance.now() - started);`;
+      const child = Bun.spawn([process.execPath, "-e", code], {
+        cwd: import.meta.dir,
+        env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` },
+        stdout: "pipe",
+      });
+      const ms = Number(await new Response(child.stdout).text());
+      expect(await child.exited).toBe(0);
+      return { args: readFileSync(path.join(bin, "args"), "utf8").trim().split("\n"), ms };
+    } finally {
+      rmSync(bin, { recursive: true, force: true });
+    }
+  }
+
+  test("asks the connection every command uses, and only to stop taking new ones", async () => {
+    const { args } = await retire("exit 255"); // as when there is none
+    const options = sshCommandArgs("spark.invalid", "uptime").slice(1, -3);
+    expect(options).toContain("ControlMaster=auto");
+    expect(args).toEqual([...options, "-O", "stop", "--", "spark.invalid"]);
+  });
+
+  test("gives up on a connection that does not answer", async () => {
+    const { ms } = await retire("trap '' TERM; exec sleep 20");
+    expect(ms).toBeGreaterThan(900);
+    expect(ms).toBeLessThan(15_000);
+  }, 20_000);
 });
 
 describe("remote deadline wrapper", () => {

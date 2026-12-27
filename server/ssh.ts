@@ -21,6 +21,8 @@ const SSH_OPTIONS = [
   "ControlPersist=60",
 ];
 
+const RETIRE_TIMEOUT_MS = 1000;
+
 const SAFE_SSH_HOST = /^[A-Za-z0-9_][A-Za-z0-9._@-]*$/;
 
 /** Rejects values ssh would parse as an option (e.g. `-oProxyCommand=...`). */
@@ -33,6 +35,22 @@ export function assertSafeSshHost(host: string): string {
 
 export function sshCommandArgs(host: string, remoteCommand: string): string[] {
   return ["ssh", ...SSH_OPTIONS, "--", assertSafeSshHost(host), remoteCommand];
+}
+
+/**
+ * Makes the next command open a new shared connection to `host`. Commands already running on the
+ * old one keep it until they end.
+ */
+export async function retireSharedConnection(host: string): Promise<void> {
+  // All options, not only ControlPath: with `ControlMaster yes` in the user's ssh config this would log in instead.
+  const proc = Bun.spawn(["ssh", ...SSH_OPTIONS, "-O", "stop", "--", assertSafeSshHost(host)], {
+    stdin: "ignore",
+    stdout: "ignore",
+    stderr: "ignore", // it complains when there is no shared connection
+    timeout: RETIRE_TIMEOUT_MS,
+    killSignal: "SIGKILL",
+  });
+  await proc.exited;
 }
 
 export function sshTerminalArgs(host: string): string[] {
