@@ -143,10 +143,13 @@ SparkPit pairs up link ports that are on the same network (the same subnet) and 
 bun run dev       # server on http://127.0.0.1:7700, restarts when code changes
 bun run dev:web   # Vite dev server on http://127.0.0.1:5173, forwarding to :7700
 bun run check     # typecheck, lint and tests
+bun run build     # rebuild the web client, even if nothing changed
 bun run demo      # the dashboard against simulated Sparks
 ```
 
 Open the access link from `bun run dev` once, then use the Vite address; both share the login. Set `SPARKPIT_TOKEN` while developing so restarts keep the same link.
+
+`bun run start` and the demos build the web client only when its files or packages changed since the last build.
 
 The tests include one that starts the real server against simulated fleets of one, four and eight Sparks (`server/fleet.integration.test.ts`). The simulated Sparks live in `demo/`: a stand-in `ssh` command that never opens a connection.
 
