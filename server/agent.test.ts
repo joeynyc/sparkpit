@@ -12,8 +12,11 @@ const TEST_TIMEOUT_MS = 40_000;
 const OUTPUT = {
   "nvidia-smi": `case "$*" in
   *TEMPERATURE*) echo "        GPU T.Limit Temp                  : 45 C" ;;
-  *query-gpu*) echo "NVIDIA GB10, 580.95.05, 87, 61, 43.10, 2418, P0" ;;
-  *) echo "1, python3, 1024" ;;
+  *query-gpu*) [ $mode = idle ] && util=0 || util=87; echo "NVIDIA GB10, 580.95.05, $util, 61, 43.10, 2418, P0" ;;
+  *PIDS*) printf '\\n==============NVSMI LOG==============\\n\\nAttached GPUs  : 1\\nGPU 0000000F:01:00.0\\n'
+    if [ $mode = idle ]; then printf '    Processes                         : None\\n\\n'
+    else printf '    Processes\\n        Process ID                    : 1\\n            Type                      : C\\n            Name                      : python3\\n            Used GPU Memory           : 1024 MiB\\n\\n'; fi ;;
+  *) [ $mode = idle ] || echo "1, python3, 1024" ;;
 esac`,
   docker: `printf 'a1\\tweb\\tnginx\\trunning\\tUp 2 days\\t\\nb2\\tjob\\tbusybox\\texited\\tExited (0)\\t\\n'`,
   ip: `echo "2: lo    inet 127.0.0.1/8 scope host lo"`,
@@ -21,7 +24,7 @@ esac`,
   ps: `echo "1 0.5 2048 init /sbin/init"`,
 };
 type Command = keyof typeof OUTPUT;
-type Mode = "ok" | "slow" | "hang" | "fail" | "empty" | "error text";
+type Mode = "ok" | "idle" | "slow" | "hang" | "fail" | "empty" | "error text" | "fault text" | "fault fields";
 
 let cleanup: (() => void)[] = [];
 afterEach(() => {
@@ -40,7 +43,20 @@ function fakeCommands(modes: Partial<Record<Command, Mode>> = {}) {
     writeFileSync(
       file,
       `#!/bin/sh
+echo "$$ $*" >> "${file}.runs"
+run() {
 read -r mode < "${file}.mode"
+case $mode in
+  # Lasts for as long as a process that has seen it, whatever the mode becomes.
+  "fault "*) broken=$mode ;;
+esac
+case $broken in
+  "fault text") echo "Unable to determine the device handle for GPU0: Unknown Error"; return ;;
+  "fault fields") case "$*" in
+    *query-gpu*) echo "NVIDIA GB10, 580.95.05, [Unknown Error], [Unknown Error], [Unknown Error], [Unknown Error], [Unknown Error]" ;;
+    *) echo "[Unknown Error]" ;;
+  esac; return ;;
+esac
 case $mode in
   hang) echo $$ >> "${file}.hung"; exec ${Bun.which("sleep")} 60 ;;
   slow) ${Bun.which("sleep")} 0.4 ;;
@@ -49,6 +65,9 @@ case $mode in
   "error text") echo "Failed to initialize NVML: Driver/library version mismatch"; exit 18 ;;
 esac
 ${OUTPUT[command]}
+}
+run "$@"
+case "$*" in *-lms*) while ${Bun.which("sleep")} 0.1; do run "$@"; done ;; esac
 `
     );
     chmodSync(file, 0o755);
@@ -57,6 +76,8 @@ ${OUTPUT[command]}
     dir,
     set,
     uninstall: (command: Command) => rmSync(path.join(dir, command)),
+    /** "<process ID> <arguments>" of every run, oldest first. */
+    runs: (command: Command) => readFileSync(path.join(dir, `${command}.runs`), "utf8").trim().split("\n"),
     /** Process IDs of the runs that hung, oldest first. */
     hung(command: Command): number[] {
       const log = path.join(dir, `${command}.hung`);
@@ -190,6 +211,58 @@ describe.skipIf(process.platform !== "linux")("telemetry agent", () => {
     TEST_TIMEOUT_MS
   );
 
+  test(
+    "GPU readings stay live without starting nvidia-smi again, and survive it dying",
+    async () => {
+      const commands = fakeCommands();
+      const agent = startAgent(commands.dir);
+      const gpuRuns = () => commands.runs("nvidia-smi").filter((run) => !run.includes("TEMPERATURE"));
+      expect((await agent.until((s) => !s.stale)).gpu.processes).toMatchObject([{ pid: 1, name: "python3", memoryMiB: 1024 }]);
+      while (gpuRuns().length < 4) await agent.next();
+
+      commands.set("nvidia-smi", "idle");
+      const idle = await agent.until((s) => s.gpu.utilPct === 0 && s.gpu.processes.length === 0);
+      expect(idle.memory.gpuAllocatedBytes).toBe(0);
+      // One single run and one left running, for each of the two queries.
+      expect(gpuRuns()).toHaveLength(4);
+
+      const loops = gpuRuns().filter((run) => run.includes("-lms")).map((run) => parseInt(run, 10));
+      expect(loops).toHaveLength(2);
+      for (const pid of loops) process.kill(pid, "SIGKILL");
+      commands.set("nvidia-smi", "ok");
+      await agent.until((s) => s.gpu.utilPct === 87 && s.gpu.processes.length === 1);
+      expect(loops.filter(isRunning)).toEqual([]);
+    },
+    TEST_TIMEOUT_MS
+  );
+
+  test(
+    "a fault is never shown as an idle GPU, nor for longer than new nvidia-smi runs have it",
+    async () => {
+      await Promise.all(
+        (["fault text", "fault fields"] as const).map(async (fault) => {
+          const commands = fakeCommands();
+          const agent = startAgent(commands.dir);
+          while ((await agent.next()).stale || commands.runs("nvidia-smi").filter((run) => run.includes("-lms")).length < 2);
+
+          commands.set("nvidia-smi", fault);
+          let sample = await agent.next();
+          for (; !sample.stale; sample = await agent.next()) {
+            expect(sample.gpu).toMatchObject({ utilPct: 87, tempC: 61, processes: [{ pid: 1 }] });
+          }
+          expect(Object.keys(sample.stale)).toEqual(["gpu"]);
+          expect(sample.gpu.utilPct).toBe(87);
+
+          // Had the running ones survived, they would still print the fault.
+          commands.set("nvidia-smi", "ok");
+          const recovered = await agent.until((s) => !s.stale);
+          expect(recovered.uptimeSec - sample.uptimeSec).toBeLessThan(6);
+        })
+      );
+    },
+    TEST_TIMEOUT_MS
+  );
+
   /** What a Python script prints after importing the agent as a module. */
   const inAgent = (script: string, PATH = process.env.PATH): string => {
     const preamble = "import sys, threading\nsys.dont_write_bytecode = True\nsys.path.insert(0, sys.argv[1])\nimport agent\n";
@@ -197,6 +270,147 @@ describe.skipIf(process.platform !== "linux")("telemetry agent", () => {
     expect(run.stderr.toString()).toBe("");
     return run.stdout.toString();
   };
+
+  test("an nvidia-smi left running that ends, goes silent, prints an error or is not read for long is replaced, at most every 30 s", () => {
+    const printed = inAgent(`
+import types
+now = 0.0
+agent.time = types.SimpleNamespace(monotonic=lambda: now)
+def parse(text):
+    if text == "bad":
+        raise ValueError(text)
+    return text
+def single():
+    return "single"
+def loop(script):
+    # "-lms 500", added for nvidia-smi, only fills the script's arguments here.
+    return agent.SmiLoop(["/bin/sh", "-c", script + "; exec ${Bun.which("sleep")} 60"], b"|", parse, single)
+def until(loop, wanted):
+    """Reads without moving the clock: how fast the shell prints does not matter."""
+    while loop.read() != wanted:
+        pass
+
+live = loop("printf 'one|two|thr'")
+print(live.read(), live.proc is not None)
+until(live, "two")
+print("rest", live.partial)
+now = 2.0
+print(live.read(), live.proc is not None)  # nothing new yet
+now = 2.6
+old = live.proc
+print(live.read(), live.proc, old.returncode)  # silent for too long
+now = 29.0
+live.read()
+print("before 30 s", live.proc)
+now = 30.0
+live.read()
+print("after 30 s", live.proc is not None, live.proc.pid != old.pid, len(agent.running))
+
+ended = loop("exit 0")
+ended.read()
+ended.proc.wait()
+print(ended.read(), ended.proc)
+
+broken = loop("printf 'good|bad|'")
+broken.read()
+while broken.proc:
+    broken.read()
+print(broken.read(), broken.proc)  # a reading that cannot be used ends it at once
+
+missing = agent.SmiLoop(["/not/installed"], b"|", parse, single)
+print(missing.read(), missing.proc)
+
+paused = loop("printf 'old|'")
+paused.read()
+now += 60  # the reading that waited in the pipe is not passed off as new
+first = paused.proc
+print(paused.read(), first.returncode)
+for proc in agent.running:
+    proc.kill()
+`);
+    expect(printed.trim().split("\n")).toEqual([
+      "single True",
+      "rest b'thr'",
+      "single True",
+      "single None -9",
+      "before 30 s None",
+      "after 30 s True True 1",
+      "single None",
+      "single None",
+      "single None",
+      "single -9",
+    ]);
+  });
+
+  test("reads compute processes of every GPU, and rejects what it cannot read completely", () => {
+    const printed = inAgent(`
+import json
+def process(pid, kind="C", name="python3", memory="10 MiB", extra=""):
+    return f"""        GPU instance ID                   : N/A
+        Compute instance ID               : N/A
+        Process ID                        : {pid}
+            Type                          : {kind}
+{extra}            Name                          : {name}
+            Used GPU Memory               : {memory}
+"""
+def log(*gpus, attached=None):
+    text = "\\n====NVSMI LOG====\\n\\nTimestamp : now\\n\\nAttached GPUs    : " + str(attached or len(gpus)) + "\\n"
+    for gpu in gpus:
+        text += "GPU 0000000F:01:00.0\\n    Processes" + ("\\n" + gpu if "Process ID" in gpu else gpu) + "\\n"
+    return text
+NONE = "                         : None\\n"
+def attempt(parse, *args):
+    try:
+        return parse(*args)
+    except ValueError:
+        return "rejected"
+L, A, G = agent.parse_processes, agent.parse_apps, agent.parse_gpu
+print(json.dumps({
+    "types": attempt(L, log(process(1) + process(2, "G") + process(3, "C+G"), NONE, process(4, "M") + process(5, "M+C"))),
+    "names": attempt(L, log(process(1, name="a, b : c") + process(2, name="Type : C"))),
+    "none": attempt(L, log(NONE)),
+    "bad": [attempt(L, text) for text in (
+        "",
+        "Unable to determine the device handle for GPU0: Unknown Error\\n",
+        log("                         : Unknown Error\\n"),
+        log("                         : N/A\\n"),
+        log("\\n"),
+        log(process(1, extra="            Priority : 1\\n")),
+        log(process(1) + process(2, extra="            Priority : 1\\n")),
+        log(process(1).replace("python3\\n", "python3\\n            Priority : 1\\n") + process(2)),
+        log("\\n".join(process(1).split("\\n")[:-2]) + "\\n" + process(2)),
+        log(process(1) + "\\n".join(process(2).split("\\n")[:-2]) + "\\n"),
+        log(process(1, name="two\\nlines") + process(2)),
+        log(process("x")),
+        log(process(1, "X")),
+        log(process(1, memory="N/A")),
+        log(process(1, memory="[Unknown Error]")),
+        log(NONE, attached=2),
+    )],
+    "apps": attempt(A, "1, a? b, 10\\n2, two\\nlines, [N/A]\\n3, c, 30"),
+    "no apps": [attempt(A, text) for text in ("", "[N/A]", "[Not Supported]\\n[Not Supported]")],
+    "bad apps": [attempt(A, text) for text in ("Failed to initialize NVML", "[Unknown Error]", "1, a, 10\\n[GPU is lost]", "1, a, [Unknown Error]", "5, x, [Unknown Error]\\n6, y, 10", "5, x\\n6, y, 10", "6, y, 10\\n5, x", "5, x, 10, 3")],
+    "gpu": [attempt(G, f"GB10, 580, {util}, 61, 43.1, 2418, {pstate}", *more) == "rejected" for util, pstate, *more in (
+        ("0", "P8"),
+        ("[N/A]", "P8", agent.UNSUPPORTED),
+        ("[N/A]", "P8"),
+        ("[Unknown Error]", "P8", agent.UNSUPPORTED),
+        ("0", "[GPU is lost]", agent.UNSUPPORTED),
+        ("", "P8", agent.UNSUPPORTED),
+    )],
+}))
+`);
+    expect(JSON.parse(printed)).toEqual({
+      types: [[1, "python3", 10], [3, "python3", 10], [4, "python3", 10], [5, "python3", 10]],
+      names: [[1, "a, b : c", 10], [2, "Type : C", 10]],
+      none: [],
+      bad: Array(16).fill("rejected"),
+      apps: [[1, "a? b", 10], [2, "two\nlines", 0], [3, "c", 30]],
+      "no apps": [[], [], []],
+      "bad apps": Array(8).fill("rejected"),
+      gpu: [false, false, true, true, true, true],
+    });
+  });
 
   test("the first sample waits for commands that are only slow", () => {
     const commands = fakeCommands({ docker: "slow", "nvidia-smi": "slow", ip: "slow" });
