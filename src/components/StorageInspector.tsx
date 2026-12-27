@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import type { NodeId, NodeSnapshot } from "../../shared/types";
 import { errorMessage, scanStorage } from "../api";
 import { outputText } from "../utils/outcome";
+import { bringIntoView } from "./settled-clicks";
 
 interface StorageScan {
   nodeId: NodeId;
@@ -54,7 +55,7 @@ export function StorageInspector({ scan, node, onClose }: StorageInspectorProps)
   const panel = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (scan.pending) panel.current?.scrollIntoView({ block: "center" });
+    if (scan.pending && panel.current) bringIntoView(panel.current, "center");
   }, [scan]);
 
   return (

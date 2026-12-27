@@ -2,7 +2,16 @@ import { type MouseEvent, type RefObject, useCallback, useEffect, useRef, useSta
 
 /** How long a button must have been in its place before a mouse click on it counts. */
 const SETTLE_MS = 500;
+/** Longer for what a click on something above it has just uncovered: a slow double click may take a second. */
+const UNCOVERED_EXTRA_MS = 500;
 const MISSED_SHOWN_MS = 3000;
+const PAGE_SCROLL = "sparkpit:page-scroll";
+
+/** For every scroll the page makes itself. It jumps, and no action button counts as settled after it. */
+export function bringIntoView(el: Element, block: ScrollLogicalPosition): void {
+  el.scrollIntoView({ block });
+  document.dispatchEvent(new Event(PAGE_SCROLL));
+}
 
 interface Axis {
   scrolled: number;
@@ -16,6 +25,8 @@ export interface View<Button> {
   x: Axis;
   y: Axis;
   table: { top: number; height: number };
+  /** Down to here the bars that stay at the top of the window cover what scrolls under them. */
+  covered: number;
   buttons: Map<Button, { x: number; y: number }>;
 }
 
@@ -24,6 +35,8 @@ export interface SettledView<Button> extends View<Button> {
   since: Map<Button, number>;
 }
 
+const sameSize = (before: Axis, now: Axis) =>
+  Math.abs(before.content - now.content) <= 1 && before.visible === now.visible;
 const near = (a: number, b: number) => Math.abs(a - b) <= 1;
 
 /**
@@ -32,8 +45,7 @@ const near = (a: number, b: number) => Math.abs(a - b) <= 1;
  */
 function stayed(from: number, to: number, before: Axis, now: Axis): boolean {
   if (near(from, to)) return true;
-  const sameSize = near(before.content, now.content) && before.visible === now.visible;
-  return sameSize && near(from + before.scrolled, to + now.scrolled);
+  return sameSize(before, now) && near(from + before.scrolled, to + now.scrolled);
 }
 
 /** Carries over since when each button has been in its place; one that moved or is new starts again at `time`. */
@@ -46,10 +58,13 @@ export function settle<Button>(
   const arrived: Button[] = [];
   let moved = !before || !near(before.table.height, now.table.height) ||
     !stayed(before.table.top, now.table.top, before.y, now.y);
+  const uncovered = before !== undefined && now.covered < before.covered - 1;
   for (const [button, place] of now.buttons) {
     const old = before?.buttons.get(button);
     if (!before || !old) {
       arrived.push(button);
+    } else if (uncovered && old.y < before.covered) {
+      since.set(button, time + UNCOVERED_EXTRA_MS);
     } else if (stayed(old.x, place.x, before.x, now.x) && stayed(old.y, place.y, before.y, now.y)) {
       since.set(button, before.since.get(button) ?? time);
     } else {
@@ -58,7 +73,8 @@ export function settle<Button>(
     }
   }
   // Scrolling brings buttons into view that were in their place all along.
-  const scrolledIn = before !== undefined && !moved && !near(before.y.scrolled, now.y.scrolled);
+  const scrolledIn = before !== undefined && !moved && sameSize(before.y, now.y) &&
+    !near(before.y.scrolled, now.y.scrolled);
   for (const button of arrived) since.set(button, scrolledIn ? -Infinity : time);
   return { ...now, since };
 }
@@ -88,6 +104,9 @@ function viewOf(scroller: HTMLElement): View<Element> {
     x: { scrolled: scroller.scrollLeft, content: scroller.scrollWidth, visible: scroller.clientWidth },
     y: { scrolled: window.scrollY, content: page.scrollHeight, visible: window.innerHeight },
     table: { top: table.top, height: table.height },
+    covered: Math.max(
+      ...[...document.querySelectorAll(".topbar, .sticky-notices")].map((bar) => bar.getBoundingClientRect().bottom)
+    ),
     buttons,
   };
 }
@@ -124,7 +143,13 @@ export function useSettledClicks(scroller: RefObject<HTMLElement | null>) {
     const page = scroller.current?.closest("main");
     if (page) observer.observe(page);
     document.addEventListener("scroll", lookSoon, { capture: true, passive: true });
+    const forget = () => {
+      view.current = undefined;
+      lookSoon();
+    };
+    document.addEventListener(PAGE_SCROLL, forget);
     return () => {
+      document.removeEventListener(PAGE_SCROLL, forget);
       observer.disconnect();
       document.removeEventListener("scroll", lookSoon, { capture: true });
     };

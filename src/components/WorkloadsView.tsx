@@ -7,6 +7,7 @@ import type { ContainerActions } from "../container-actions";
 import { formatBytes } from "../utils/format";
 import { type Ending, outputText } from "../utils/outcome";
 import { ContainerTable, type Kept, keepRunning, listedContainers } from "./ContainerTable";
+import { bringIntoView } from "./settled-clicks";
 
 interface WorkloadsViewProps {
   nodes: Record<NodeId, NodeSnapshot>;
@@ -141,7 +142,7 @@ export const WorkloadsView = memo(function WorkloadsView({ nodes, actions }: Wor
 
   // The drawer renders above the table; bring it into view when a row far down opens it.
   useEffect(() => {
-    if (openDrawerKey) drawerRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    if (openDrawerKey && drawerRef.current) bringIntoView(drawerRef.current, "start");
   }, [openDrawerKey]);
 
   const fleetNodes = Object.values(nodes);
