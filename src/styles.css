@@ -226,18 +226,11 @@ body {
   border-radius: 50%;
   background: var(--spark0);
   box-shadow: 0 0 8px var(--spark0);
-  animation: pulse 2s ease-in-out infinite;
 }
 
 .pulse-dot.offline {
   background: var(--crimson);
   box-shadow: 0 0 8px var(--crimson);
-  animation: none;
-}
-
-@keyframes pulse {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.45; transform: scale(0.85); }
 }
 
 .spin {
@@ -1258,7 +1251,7 @@ td.amber {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .pulse-dot, .spin, .lane-flow.flowing {
+  .spin, .lane-flow.flowing {
     animation: none;
   }
 }
