@@ -97,25 +97,33 @@ export async function* execOnNodes(nodes: NodeId[], command: string): AsyncGener
   }
 }
 
-/** Scans a node's disk; each report replaces the one before. */
-export async function* scanStorage(nodeId: NodeId): AsyncGenerator<StorageReport> {
-  const res = await fetch(`/api/storage/analyze?node=${nodeId}`, {
-    headers: { Accept: EXEC_STREAM_TYPE },
-    // A scan is over long before this, so the server or the way to it must be gone.
-    signal: AbortSignal.timeout(MAX_SILENCE_MS),
-  });
-  if (!res.body || res.headers.get("content-type") !== EXEC_STREAM_TYPE) {
-    yield await readJson<StorageReport>(res);
-    return;
-  }
-  let report: StorageReport | undefined;
-  for await (const lines of completeLines(res.body)) {
-    for (const line of lines) {
-      report = JSON.parse(line) as StorageReport;
-      yield report;
+/** Scans a node's disk; each report replaces the one before. Aborting `request` ends only the wait for it. */
+export async function* scanStorage(nodeId: NodeId, request: AbortController): AsyncGenerator<StorageReport> {
+  // A scan is over long before this, so the server or the way to it must be gone.
+  const giveUp = () => request.abort(new Error(`no result after ${MAX_SILENCE_MS / 1000} s`));
+  const timer = setTimeout(giveUp, MAX_SILENCE_MS);
+  try {
+    const res = await fetch(`/api/storage/analyze?node=${nodeId}`, {
+      headers: { Accept: EXEC_STREAM_TYPE },
+      signal: request.signal,
+    });
+    if (!res.body || res.headers.get("content-type") !== EXEC_STREAM_TYPE) {
+      yield await readJson<StorageReport>(res);
+      return;
     }
+    let report: StorageReport | undefined;
+    for await (const lines of completeLines(res.body)) {
+      for (const line of lines) {
+        report = JSON.parse(line) as StorageReport;
+        yield report;
+      }
+    }
+    if (!report || report.running) throw new Error("the server stopped answering");
+  } catch (err) {
+    throw request.signal.aborted ? request.signal.reason : err;
+  } finally {
+    clearTimeout(timer);
   }
-  if (!report || report.running) throw new Error("the server stopped answering");
 }
 
 export function errorMessage(err: unknown): string {

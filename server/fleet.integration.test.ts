@@ -454,7 +454,7 @@ test(
     const leavePage = browse(fleet);
     const reports: StorageReport[] = [];
     try {
-      for await (const report of scanStorage(node)) {
+      for await (const report of scanStorage(node, new AbortController())) {
         reports.push(report);
         if (report.output.includes("/models")) release();
       }
@@ -476,11 +476,21 @@ test(
     const fleet = await startFleet(1, "ring");
     const release = fleet.hold(0);
     const route = `/api/storage/analyze?node=${fleet.ids[0]}`;
-    for (let i = 0; i < 4; i++) {
-      const client = new AbortController();
-      const res = await fleet.api(route, undefined, { headers: { Accept: EXEC_STREAM_TYPE }, signal: client.signal });
-      expect(res.headers.get("content-type")).toBe(EXEC_STREAM_TYPE);
-      client.abort();
+    const leavePage = browse(fleet);
+    try {
+      // Two leave before the first report, two after it.
+      for (let i = 1; i <= 4; i++) {
+        const request = new AbortController();
+        const reports = scanStorage(fleet.ids[0], request);
+        const first = reports.next();
+        if (i > 2) expect((await first).value).toMatchObject({ running: true });
+        else await until("the scan to reach the node", async () => fleet.received("du -h").length === i);
+        const next = i > 2 ? reports.next() : first;
+        request.abort();
+        expect(await next.then(() => "a report", () => "ended")).toBe("ended");
+      }
+    } finally {
+      leavePage();
     }
     // Given time to notice the disconnects, the server still counts all four as running.
     await Bun.sleep(500);

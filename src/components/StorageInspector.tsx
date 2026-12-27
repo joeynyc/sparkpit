@@ -13,11 +13,12 @@ interface StorageScan {
 
 export function useStorageScan() {
   const [scan, setScan] = useState<StorageScan | null>(null);
-  // A later scan or CLOSE supersedes the one before.
-  const latest = useRef<symbol>(undefined);
+  // A later scan or CLOSE supersedes the one before, and frees its connection: browsers allow only six.
+  const latest = useRef<AbortController>(undefined);
 
   const inspect = async (nodeId: NodeId) => {
-    const request = Symbol();
+    latest.current?.abort();
+    const request = new AbortController();
     latest.current = request;
     const show = (output: string) => {
       if (latest.current === request) setScan({ nodeId, output, pending: false });
@@ -25,7 +26,7 @@ export function useStorageScan() {
     setScan({ nodeId, output: "Scanning home directories and Docker disk usage over SSH…", pending: true });
     let found = "";
     try {
-      for await (const report of scanStorage(nodeId)) {
+      for await (const report of scanStorage(nodeId, request)) {
         found = report.output;
         show(report.running ? `${found}\n\n[still scanning…]` : outputText(found, report, "(no output)"));
       }
@@ -35,6 +36,7 @@ export function useStorageScan() {
   };
 
   const close = () => {
+    latest.current?.abort();
     latest.current = undefined;
     setScan(null);
   };

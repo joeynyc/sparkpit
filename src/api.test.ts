@@ -145,7 +145,7 @@ test("a server that goes silent without closing the connection is given up on", 
 async function scan(): Promise<{ reports: StorageReport[]; error?: unknown }> {
   const reports: StorageReport[] = [];
   try {
-    for await (const report of scanStorage("a")) reports.push(report);
+    for await (const report of scanStorage("a", new AbortController())) reports.push(report);
   } catch (error) {
     return { reports, error };
   }
