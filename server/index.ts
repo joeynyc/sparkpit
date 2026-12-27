@@ -21,7 +21,7 @@ import {
   tokenMatches,
 } from "./security";
 import { sshTerminalArgs } from "./ssh";
-import { STORAGE_SCAN, storageReport } from "./storage-scan";
+import { hasFinalList, STORAGE_SCAN, storageReport } from "./storage-scan";
 import { execTargets, isConfiguredNode } from "./targets";
 
 const DIST_DIR = path.resolve(import.meta.dir, "../dist");
@@ -189,55 +189,58 @@ function streamExec(targets: readonly NodeId[], command: string): ReadableStream
 
 /**
  * Scans a node's disk. A client that takes a stream also gets what was found so far, as JSON lines that each
- * replace the one before; a quick scan has none, and answers with plain JSON. The scan ends when the client leaves.
+ * replace the one before; a quick scan has none, and answers with plain JSON.
  */
-async function analyzeStorage(req: Request, nodeId: NodeId): Promise<Response> {
+async function analyzeStorage(nodeId: NodeId, wantsStream: boolean): Promise<Response> {
   const encoder = new TextEncoder();
+  let connected = true;
   let lines!: ReadableStreamDefaultController<Uint8Array>;
   const body = new ReadableStream<Uint8Array>({
     start(controller) {
       lines = controller;
     },
+    cancel() {
+      // As in streamExec: the scan still runs to its own end or deadline.
+      connected = false;
+    },
   });
   const send = (report: StorageReport) => {
-    if (!req.signal.aborted) lines.enqueue(encoder.encode(`${JSON.stringify(report)}\n`));
+    if (connected) lines.enqueue(encoder.encode(`${JSON.stringify(report)}\n`));
   };
 
   const streaming = Promise.withResolvers<null>();
   let latest = { stdout: "", stderr: "" };
   let timer: Timer | undefined;
+  const onOutput = (stdout: string, stderr: string) => {
+    latest = { stdout, stderr };
+    timer ??= setTimeout(() => {
+      timer = undefined;
+      send({ running: true, output: storageReport(latest.stdout, latest.stderr) });
+      streaming.resolve(null);
+    }, SCAN_REPORT_INTERVAL_MS);
+  };
   const scan = collector
-    .execOnNode(nodeId, STORAGE_SCAN, SCAN_TIMEOUT_MS, {
-      signal: req.signal,
-      onOutput(stdout, stderr) {
-        latest = { stdout, stderr };
-        timer ??= setTimeout(() => {
-          timer = undefined;
-          send({ running: true, output: storageReport(latest.stdout, latest.stderr) });
-          streaming.resolve(null);
-        }, SCAN_REPORT_INTERVAL_MS);
-      },
-    })
+    .execOnNode(nodeId, STORAGE_SCAN, SCAN_TIMEOUT_MS, wantsStream ? onOutput : undefined)
     .finally(() => clearTimeout(timer))
     .then((res) => ({
       nodeId,
       output: storageReport(res.stdout, res.stderr),
       durationMs: res.durationMs,
       exitCode: res.exitCode,
-      truncated: res.truncated,
+      // A scan can also be killed with an exit status that does not show it.
+      truncated: res.truncated || !(hasFinalList(res.stdout) || res.timedOut || res.outcome),
       timedOut: res.timedOut,
       outcome: res.outcome,
     }));
 
-  const wantsStream = req.headers.get("accept") === EXEC_STREAM_TYPE;
-  const quick = await (wantsStream ? Promise.race([scan, streaming.promise]) : scan);
+  const quick = await Promise.race([scan, streaming.promise]);
   if (quick) return json(quick);
   scan
     .then((report) => {
       send(report);
-      lines.close();
+      if (connected) lines.close();
     })
-    .catch((err) => lines.error(err)); // does nothing if the client has left
+    .catch((err) => lines.error(err));
   return respond(body, 200, { "Content-Type": EXEC_STREAM_TYPE, "Cache-Control": "no-store" });
 }
 
@@ -329,7 +332,7 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
   if (route === "GET /api/storage/analyze") {
     const nodeParam = url.searchParams.get("node");
     if (!isValidNodeId(nodeParam)) return json({ error: "invalid node" }, 400);
-    return analyzeStorage(req, nodeParam);
+    return analyzeStorage(nodeParam, req.headers.get("accept") === EXEC_STREAM_TYPE);
   }
 
   return json({ error: "not found" }, 404);

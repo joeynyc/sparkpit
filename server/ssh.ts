@@ -92,13 +92,8 @@ interface SshRunResult {
   outcome?: "unknown";
 }
 
-/** For a caller that follows a command while it runs, and may leave before its end. */
-export interface Follower {
-  /** Gives the command up. The node learns of it only by the end of the command's stdin, which is open until then. */
-  signal: AbortSignal;
-  /** Called as output arrives, with all of it so far. */
-  onOutput(stdout: string, stderr: string): void;
-}
+/** Called as a command's output arrives, with all of it so far. */
+export type OnOutput = (stdout: string, stderr: string) => void;
 
 const REMOTE_KILL_GRACE_SEC = 2;
 const LOCAL_BACKSTOP_MS = 5000;
@@ -126,11 +121,11 @@ export async function runSsh(
   host: string,
   remoteCommand: string,
   timeoutMs: number,
-  follower?: Follower
+  onOutput?: OnOutput
 ): Promise<SshRunResult> {
   const started = Date.now();
   const proc = Bun.spawn(sshCommandArgs(host, withRemoteDeadline(remoteCommand, timeoutMs)), {
-    stdin: follower ? "pipe" : "ignore",
+    stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -138,21 +133,19 @@ export async function runSsh(
   const stop = () => proc.kill("SIGKILL");
   // Only reached if the connection hangs; normally the node enforces the deadline.
   const backstop = new AbortController();
-  const giveUp = () => {
+  const timer = setTimeout(() => {
     stop();
     // A multiplexed client lends its output pipes to the shared connection, which can keep them open after its death.
     backstop.abort();
-  };
-  const timer = setTimeout(giveUp, timeoutMs + LOCAL_BACKSTOP_MS);
-  follower?.signal.addEventListener("abort", giveUp);
+  }, timeoutMs + LOCAL_BACKSTOP_MS);
 
   const soFar = { stdout: "", stderr: "" };
   const follow = (name: keyof typeof soFar) => {
-    if (!follower) return undefined;
+    if (!onOutput) return undefined;
     const decoder = new TextDecoder();
     return (chunk: Uint8Array) => {
       soFar[name] += decoder.decode(chunk, { stream: true });
-      follower.onOutput(soFar.stdout, soFar.stderr);
+      onOutput(soFar.stdout, soFar.stderr);
     };
   };
 

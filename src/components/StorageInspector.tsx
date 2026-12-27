@@ -13,23 +13,19 @@ interface StorageScan {
 
 export function useStorageScan() {
   const [scan, setScan] = useState<StorageScan | null>(null);
-  const latest = useRef<AbortController>(undefined);
+  // A later scan or CLOSE supersedes the one before.
+  const latest = useRef<symbol>(undefined);
 
   const inspect = async (nodeId: NodeId) => {
-    // A later scan or CLOSE ends the one before.
-    latest.current?.abort();
-    const request = new AbortController();
+    const request = Symbol();
     latest.current = request;
-    // A browser may keep a page that was left, and its connections, for the Back button.
-    const leave = () => request.abort(new Error("the page was left"));
-    window.addEventListener("pagehide", leave, { signal: request.signal });
     const show = (output: string) => {
       if (latest.current === request) setScan({ nodeId, output, pending: false });
     };
     setScan({ nodeId, output: "Scanning home directories and Docker disk usage over SSH…", pending: true });
     let found = "";
     try {
-      for await (const report of scanStorage(nodeId, request)) {
+      for await (const report of scanStorage(nodeId)) {
         found = report.output;
         show(report.running ? `${found}\n\n[still scanning…]` : outputText(found, report, "(no output)"));
       }
@@ -39,7 +35,6 @@ export function useStorageScan() {
   };
 
   const close = () => {
-    latest.current?.abort();
     latest.current = undefined;
     setScan(null);
   };

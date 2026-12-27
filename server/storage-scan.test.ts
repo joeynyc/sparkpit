@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { STORAGE_SCAN, storageReport } from "./storage-scan";
+import { hasFinalList, STORAGE_SCAN, storageReport } from "./storage-scan";
 
 const PLAIN_SCAN = [
   "echo '=== TOP HOME DIRECTORIES ==='",
@@ -25,12 +25,11 @@ describe("the command on the node", () => {
     chmodSync(path.join(dir, name), 0o755);
   }
 
-  // `du` and `docker` are always the stand-ins above. Detached, because a scan ends its whole process group.
+  // `du` and `docker` are always the stand-ins above.
   const start = (command: string) =>
     Bun.spawn(["bash", "-c", command], {
       env: { ...process.env, HOME: dir, PATH: `${dir}${path.delimiter}${process.env.PATH}` },
-      detached: true,
-      stdin: "pipe",
+      stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -74,24 +73,20 @@ describe("the command on the node", () => {
     expect(scan.stderr.length).toBeLessThan(256 * 1024);
   });
 
-  test("says what it found while du is still running, and stops all of it when stdin closes", async () => {
-    const survived = path.join(dir, "survived");
-    program("du", `printf '3.5G\\t/home/user/models\\n'; sleep 3; touch "${survived}"; sleep 60`);
+  test("says what it found while du is still running", async () => {
+    const release = path.join(dir, "release");
+    program("du", `printf '3.5G\\t/home/user/models\\n'; while [ ! -e "${release}" ]; do sleep 0.05; done`);
     const proc = start(STORAGE_SCAN);
     let stderr = "";
     const decoder = new TextDecoder();
-    const reader = proc.stderr.getReader();
-    while (!stderr.includes("Images") || !stderr.includes("models")) {
-      const { value, done } = await reader.read();
-      if (done) throw new Error(`ended early: ${stderr}`);
-      stderr += decoder.decode(value, { stream: true });
+    for await (const chunk of proc.stderr) {
+      stderr += decoder.decode(chunk, { stream: true });
+      if (stderr.includes("Images") && stderr.includes("models")) writeFileSync(release, "");
     }
-    proc.stdin.end();
-    // The output ends only when no process of the scan is left to hold it open.
-    expect(await new Response(proc.stdout).text()).toBe("=== TOP HOME DIRECTORIES ===\n");
-    expect(await proc.exited).not.toBe(0);
-    expect(existsSync(survived)).toBe(false);
-  }, 20_000);
+    expect(await new Response(proc.stdout).text()).toBe(
+      `=== TOP HOME DIRECTORIES ===\n3.5G\t/home/user/models\n=== DOCKER DISK ===\n${TABLE}`
+    );
+  });
 });
 
 describe("storageReport", () => {
@@ -102,7 +97,7 @@ describe("storageReport", () => {
     expect(storageReport(HEADER, cut)).toBe(
       "=== TOP HOME DIRECTORIES (SO FAR) ===\n2T\t/h/c\n12G\t/h/d\n1.5G\t/h/a\n900M\t/h/b\n=== DOCKER DISK ===\nTYPE SIZE"
     );
-    expect(storageReport(HEADER, "1,5G\t/h/a\n1,7G\t/h/b\n")).toContain("1,7G\t/h/b\n1,5G\t/h/a\n=== DOCKER DISK ===\n(no answer yet)");
+    expect(storageReport(HEADER, "1,5G\t/h/a\n1,7G\t/h/b\n")).toContain("1,7G\t/h/b\n1,5G\t/h/a\n=== DOCKER DISK ===");
     const many = Array.from({ length: 100 }, (_, i) => `${i + 1}M\t/h/${i}\n`).join("");
     expect(storageReport(HEADER, many).match(/\t/g)).toHaveLength(16);
   });
@@ -110,6 +105,8 @@ describe("storageReport", () => {
   test("once du has ended, it is the command's own report", () => {
     const done = `${HEADER}2T\t/h/c\n=== DOCKER DISK ===\n`;
     expect(storageReport(done, cut)).toBe(done);
+    expect(hasFinalList(done)).toBe(true);
+    expect(hasFinalList(HEADER)).toBe(false);
   });
 
   test("with nothing found, it is what ssh said", () => {

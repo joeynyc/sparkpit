@@ -454,7 +454,7 @@ test(
     const leavePage = browse(fleet);
     const reports: StorageReport[] = [];
     try {
-      for await (const report of scanStorage(node, new AbortController())) {
+      for await (const report of scanStorage(node)) {
         reports.push(report);
         if (report.output.includes("/models")) release();
       }
@@ -471,26 +471,23 @@ test(
 );
 
 test(
-  "a disk scan ends when its client leaves, streaming or not",
+  "a disk scan whose client left runs to its end, unheard, and then makes room",
   async () => {
     const fleet = await startFleet(1, "ring");
-    fleet.hold(0);
-    // The node takes four at a time and answers none, so each round gets there only if the one before has ended.
-    for (const [round, accept] of [EXEC_STREAM_TYPE, "*/*", EXEC_STREAM_TYPE].entries()) {
+    const release = fleet.hold(0);
+    const route = `/api/storage/analyze?node=${fleet.ids[0]}`;
+    for (let i = 0; i < 4; i++) {
       const client = new AbortController();
-      const scans = Array.from({ length: 4 }, () =>
-        fleet
-          .api(`/api/storage/analyze?node=${fleet.ids[0]}`, undefined, { headers: { Accept: accept }, signal: client.signal })
-          .then((res) => res.text())
-      );
-      const left = Promise.allSettled(scans);
-      await until("four scans to reach the node", async () => fleet.received("du -h").length === 4 * (round + 1));
-      // Long enough for the streams to start.
-      await Bun.sleep(300);
+      const res = await fleet.api(route, undefined, { headers: { Accept: EXEC_STREAM_TYPE }, signal: client.signal });
+      expect(res.headers.get("content-type")).toBe(EXEC_STREAM_TYPE);
       client.abort();
-      for (const scan of await left) expect(scan.status).toBe("rejected");
-      await Bun.sleep(500);
     }
+    // Given time to notice the disconnects, the server still counts all four as running.
+    await Bun.sleep(500);
+    expect((await fleet.api(route)).status).toBe(429);
+
+    release();
+    await until("the abandoned scans to finish", async () => (await fleet.api(route)).status === 200);
   },
   TEST_TIMEOUT_MS
 );
