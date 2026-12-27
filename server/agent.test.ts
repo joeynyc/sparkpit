@@ -367,7 +367,7 @@ def attempt(parse, *args):
 L, A, G = agent.parse_processes, agent.parse_apps, agent.parse_gpu
 print(json.dumps({
     "types": attempt(L, log(process(1) + process(2, "G") + process(3, "C+G"), NONE, process(4, "M") + process(5, "M+C"))),
-    "names": attempt(L, log(process(1, name="a, b : c") + process(2, name="two\\nlines"))),
+    "names": attempt(L, log(process(1, name="a, b : c") + process(2, name="Type : C"))),
     "none": attempt(L, log(NONE)),
     "bad": [attempt(L, text) for text in (
         "",
@@ -377,6 +377,11 @@ print(json.dumps({
         log("\\n"),
         log(process(1, extra="            Priority : 1\\n")),
         log(process(1) + process(2, extra="            Priority : 1\\n")),
+        log(process(1).replace("python3\\n", "python3\\n            Priority : 1\\n") + process(2)),
+        log("\\n".join(process(1).split("\\n")[:-2]) + "\\n" + process(2)),
+        log(process(1) + "\\n".join(process(2).split("\\n")[:-2]) + "\\n"),
+        log(process(1, name="two\\nlines") + process(2)),
+        log(process("x")),
         log(process(1, "X")),
         log(process(1, memory="N/A")),
         log(process(1, memory="[Unknown Error]")),
@@ -384,7 +389,7 @@ print(json.dumps({
     )],
     "apps": attempt(A, "1, a? b, 10\\n2, two\\nlines, [N/A]\\n3, c, 30"),
     "no apps": [attempt(A, text) for text in ("", "[N/A]", "[Not Supported]\\n[Not Supported]")],
-    "bad apps": [attempt(A, text) for text in ("Failed to initialize NVML", "[Unknown Error]", "1, a, 10\\n[GPU is lost]", "1, a, [Unknown Error]")],
+    "bad apps": [attempt(A, text) for text in ("Failed to initialize NVML", "[Unknown Error]", "1, a, 10\\n[GPU is lost]", "1, a, [Unknown Error]", "5, x, [Unknown Error]\\n6, y, 10", "5, x\\n6, y, 10", "6, y, 10\\n5, x", "5, x, 10, 3")],
     "gpu": [attempt(G, f"GB10, 580, {util}, 61, 43.1, 2418, {pstate}", *more) == "rejected" for util, pstate, *more in (
         ("0", "P8"),
         ("[N/A]", "P8", agent.UNSUPPORTED),
@@ -397,12 +402,12 @@ print(json.dumps({
 `);
     expect(JSON.parse(printed)).toEqual({
       types: [[1, "python3", 10], [3, "python3", 10], [4, "python3", 10], [5, "python3", 10]],
-      names: [[1, "a, b : c", 10], [2, "two\nlines", 10]],
+      names: [[1, "a, b : c", 10], [2, "Type : C", 10]],
       none: [],
-      bad: Array(11).fill("rejected"),
+      bad: Array(16).fill("rejected"),
       apps: [[1, "a? b", 10], [2, "two\nlines", 0], [3, "c", 30]],
       "no apps": [[], [], []],
-      "bad apps": Array(4).fill("rejected"),
+      "bad apps": Array(8).fill("rejected"),
       gpu: [false, false, true, true, true, true],
     });
   });

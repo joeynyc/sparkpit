@@ -299,19 +299,27 @@ def single_gpu():
     return parse_gpu(out.splitlines()[0], UNSUPPORTED) if out else {}
 
 
-# Names can contain line breaks, hence re.S.
-APP_ROW = re.compile(r"^(\d+), (.*?), (\d+|\[N/A\]|\[Not Supported\])$", re.M | re.S)
-PROCESS_ENTRY = re.compile(
-    r"^ +Process ID +: (\d+)\n +Type +: ([CGM+]+)\n +Name +: (.*?)\n +Used GPU Memory +: (.*?)$", re.M | re.S
-)
-
-
 def parse_apps(out):
-    """[(pid, name, MiB)] from --query-compute-apps."""
-    rest = APP_ROW.sub("", out).split("\n")
-    if any(line.strip() and line.strip() not in UNSUPPORTED for line in rest):
+    """[(pid, name, MiB)] from --query-compute-apps, where a name can only have commas shown as "?"."""
+    rows, row = [], ""
+    for line in out.split("\n"):
+        if not row and (not line.strip() or line.strip() in UNSUPPORTED):
+            continue
+        if bool(row) == bool(re.match(r"\d+, ", line)):
+            raise ValueError(out)  # not a process, or the one before it is incomplete
+        row = f"{row}\n{line}" if row else line  # a name can contain line breaks
+        pid, name, *memory = row.split(", ")
+        if memory:
+            if len(memory) > 1 or not (memory[0].isdigit() or memory[0] in UNSUPPORTED):
+                raise ValueError(out)
+            rows.append((int(pid), name.strip(), int(to_float(memory[0]))))
+            row = ""
+    if row:
         raise ValueError(out)
-    return [(int(pid), name.strip(), int(to_float(memory))) for pid, name, memory in APP_ROW.findall(out)]
+    return rows
+
+
+PROCESS_LINES = ["GPU instance ID", "Compute instance ID", "Process ID", "Type", "Name", "Used GPU Memory"]
 
 
 def parse_processes(out):
@@ -322,16 +330,22 @@ def parse_processes(out):
         raise ValueError(out)
     rows = []
     for section in sections:
-        if re.match(r" +: None$", section, re.M):
+        first, *lines = section.split("\n")
+        # Between two sections there is only the heading of the next GPU.
+        lines = [line for line in lines if line.strip() and not re.fullmatch(r"GPU [0-9A-Fa-f:.]+", line)]
+        if first.strip() == ": None" and not lines:
             continue
-        entries = PROCESS_ENTRY.findall(section)
-        if not entries or "Process ID" in PROCESS_ENTRY.sub("", section):
+        labels = [line.partition(" : ")[0].strip() for line in lines]
+        values = [line.partition(" : ")[2].strip() for line in lines]
+        size = len(PROCESS_LINES)
+        if first.strip() or not lines or labels != PROCESS_LINES * (len(lines) // size):
             raise ValueError(out)
-        for pid, kind, name, memory in entries:
-            if not memory.endswith(" MiB"):
+        for i in range(0, len(lines), size):
+            pid, kind, name, memory = values[i + 2 : i + size]
+            if not re.fullmatch(r"[CGM](\+[CGM])*", kind) or not re.fullmatch(r"\d+ MiB", memory):
                 raise ValueError(out)
             if kind != "G":  # C is compute, M compute through MPS, G graphics
-                rows.append((int(pid), name.strip(), int(memory[:-4])))
+                rows.append((int(pid), name, int(memory[:-4])))
     return rows
 
 
