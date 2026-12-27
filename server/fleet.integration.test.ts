@@ -1037,6 +1037,23 @@ test(
 );
 
 test(
+  "a node that floods the server is cut off, and the other one keeps updating",
+  async () => {
+    const fleet = await startFleet(2, "ring");
+    const [id, other] = fleet.ids;
+    writeFileSync(path.join(fleet.stateDir, `flood-${fleet.hosts[0]}`), "");
+    await until("the flood to be reported", async () => {
+      const { nodes, history } = await fleet.state();
+      // It reports every 200 ms. An answer that is late in itself would fail here too.
+      expect(Date.now() - (history[other].at(-1)?.ts ?? 0)).toBeLessThan(3000);
+      return !nodes[id].connected && nodes[id].error?.includes("far more lines than an agent sends");
+    });
+    await until("the node to reconnect", async () => (await fleet.state()).nodes[id].connected);
+  },
+  TEST_TIMEOUT_MS
+);
+
+test(
   "four nodes in a mesh: every node reports three fabric interfaces",
   async () => {
     const fleet = await startFleet(4, "mesh");

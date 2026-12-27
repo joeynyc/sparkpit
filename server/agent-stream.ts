@@ -1,10 +1,16 @@
 /** The last plain line, after which compressed lines follow. JSON has no NUL. Matches `main` in agent.py. */
 export const MARKER_LINE = "\0deflate";
 const MARKER = Buffer.from(`${MARKER_LINE}\n`);
-/** The longest line, and the most compressed text in one read. More than 50 times a sample with 500 containers. */
+/** More than 50 times a sample with 500 containers. */
 export const MAX_LINE_CHARS = 8 * 1024 * 1024;
 /** Three times the largest sample with 500 containers. Inflated, it is at most 1,032 times longer. */
 const MAX_FRAME_BYTES = 32 * 1024;
+/** Frames that can be waiting after a pause: hours of samples, more than ssh and the network hold. */
+const MAX_FRAME_BACKLOG = 20_000;
+/** Frames per second above which a backlog builds up. An agent sends about one, or a few when containers change. */
+const FRAMES_PER_SEC = 100;
+/** A frame counts once more for each of these, so that a few bytes cannot stand for endless text. */
+const CHARS_PER_FRAME = 16 * 1024;
 /** How far back deflate can refer. */
 const WINDOW_BYTES = 32 * 1024;
 /** What a zlib sync flush, and so every frame, ends with. */
@@ -30,35 +36,52 @@ class FrameInflater {
   private lengthBytes = 0;
   private length = 0;
   private received = 0;
+  private data: Uint8Array = this.input.subarray(0, 0);
+  private at = 0;
+  private backlog = 0;
+  private countedAt = performance.now();
 
   constructor() {
     this.input.set(WINDOW_HEADER);
   }
 
-  /** Adds the lines that `data` completes to `lines`. */
-  push(data: Uint8Array, lines: string[]): void {
-    let at = 0;
-    let chars = 0;
-    while (at < data.length) {
+  /** Call only when `next` has returned null. */
+  add(data: Uint8Array): void {
+    this.data = data;
+    this.at = 0;
+  }
+
+  /** The text of the next frame, or null when more data is needed. */
+  next(): string | null {
+    const { data } = this;
+    while (this.at < data.length) {
       if (this.lengthBytes < 4) {
-        this.length = this.length * 256 + data[at++];
+        this.length = this.length * 256 + data[this.at++];
         if (++this.lengthBytes === 4 && (this.length < 4 || this.length > MAX_FRAME_BYTES)) {
           throw new Error("not a compressed line");
         }
         continue;
       }
-      const part = data.subarray(at, at + this.length - this.received);
+      const part = data.subarray(this.at, this.at + this.length - this.received);
       this.input.set(part, FRAME_AT + this.received);
-      at += part.length;
+      this.at += part.length;
       this.received += part.length;
-      if (this.received < this.length) return;
+      if (this.received < this.length) return null;
       const text = this.inflate();
-      // A few bytes can hold very much text, so many such frames in one read would stall the server.
-      chars += text.length;
-      if (chars > MAX_LINE_CHARS) throw tooLong();
-      for (const line of text.split("\n")) lines.push(line);
       this.lengthBytes = this.length = this.received = 0;
+      this.count(text);
+      return text;
     }
+    return null;
+  }
+
+  /** Gives up on a stream that no agent could have sent, rather than keep the server busy with it. */
+  private count(text: string): void {
+    const now = performance.now();
+    this.backlog = Math.max(0, this.backlog - ((now - this.countedAt) / 1000) * FRAMES_PER_SEC);
+    this.backlog += 1 + text.length / CHARS_PER_FRAME;
+    this.countedAt = now;
+    if (this.backlog > MAX_FRAME_BACKLOG) throw new Error("far more lines than an agent sends");
   }
 
   /** The text of the frame received, whole lines without the last newline. */
@@ -76,7 +99,7 @@ class FrameInflater {
   }
 }
 
-const tooLong = () => new Error(`more than ${MAX_LINE_CHARS} characters at once`);
+const tooLong = () => new Error(`a line is longer than ${MAX_LINE_CHARS} characters`);
 
 /**
  * Splits what an agent sends into lines. Login banners and shell noise can come before the agent's own.
@@ -84,28 +107,53 @@ const tooLong = () => new Error(`more than ${MAX_LINE_CHARS} characters at once`
  */
 export class AgentLines {
   private readonly decoder = new TextDecoder();
-  private unfinished = "";
   private matched = 0; // bytes of the marker seen so far; it can be split between chunks
   private inflater: FrameInflater | null = null;
+  /** The start of a plain line whose end has not arrived. */
+  private unfinished = "";
+  /** Text whose lines from `at` on have not been returned, or null. */
+  private text: string | null = null;
+  private at = 0;
 
-  /** The lines that `chunk` completes. Throws when it cannot be inflated or a line does not end. */
-  push(chunk: Uint8Array): string[] {
+  /** Takes the next data. Call only when `next` has returned null. */
+  add(chunk: Uint8Array): void {
     if (this.inflater) {
-      const lines: string[] = [];
-      this.inflater.push(chunk, lines);
-      return lines;
+      this.inflater.add(chunk);
+      return;
     }
-
     const end = this.findMarker(chunk);
-    const lines = this.decoder.decode(chunk.subarray(0, end), { stream: true }).split("\n");
-    lines[0] = this.unfinished + lines[0];
-    this.unfinished = lines.pop() ?? "";
-    if (this.unfinished.length > MAX_LINE_CHARS) throw tooLong();
+    const text = this.decoder.decode(chunk.subarray(0, end), { stream: true });
+    const newline = text.lastIndexOf("\n");
+    if (newline === -1) {
+      this.unfinished += text;
+      if (this.unfinished.length > MAX_LINE_CHARS) throw tooLong();
+      return;
+    }
+    this.text = this.unfinished + text.slice(0, newline);
+    this.unfinished = text.slice(newline + 1);
     if (this.matched === MARKER.length) {
       this.inflater = new FrameInflater();
-      this.inflater.push(chunk.subarray(end), lines);
+      this.inflater.add(chunk.subarray(end));
     }
-    return lines;
+  }
+
+  /**
+   * The next complete line, or null when more data is needed. One at a time, so that the caller can pause.
+   * Throws when the data cannot be inflated or a line does not end.
+   */
+  next(): string | null {
+    const text = this.text ?? this.inflater?.next() ?? null;
+    if (text === null) return null;
+    const start = this.at;
+    const newline = text.indexOf("\n", start);
+    if (newline === -1) {
+      this.text = null;
+      this.at = 0;
+      return text.slice(start);
+    }
+    this.text = text;
+    this.at = newline + 1;
+    return text.slice(start, newline);
   }
 
   /** Where the marker ends in `chunk`, or the length of `chunk`. */

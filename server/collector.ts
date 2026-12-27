@@ -46,6 +46,8 @@ const COMMAND_HOLD_MS = 10_000;
  */
 const SILENCE_LIMIT_MS = 30_000;
 const HOST_PING_INTERVAL_MS = 8000;
+/** How long one node's data may keep the server from the other nodes and the browsers. */
+const MAX_TURN_MS = 10;
 const MAX_CONCURRENT_EXECS_PER_NODE = 4;
 const MAX_STREAM_STDERR_BYTES = 4096;
 const SLOW_FIELDS = ["containers", "topProcesses", "ports"] as const satisfies readonly SlowNodeField[];
@@ -395,12 +397,23 @@ export class FleetCollector {
     let compressed = false;
     let pinged = false;
     const input = new AgentLines();
+    let turnStart = 0;
+    let turnEnd = 0;
     for await (const chunk of stdout) {
       this.checkForSleep();
       if (run !== this.streamRuns[id]) return; // read before the sleep, so no longer true
       // Any data counts, not only a whole sample: a large one can take long on a slow link.
       this.silentTicks[id] = 0;
-      for (const line of input.push(chunk)) {
+      // Data that was already waiting arrives without a pause, so it belongs to the same turn.
+      if (performance.now() - turnEnd > 1) turnStart = performance.now();
+      input.add(chunk);
+      for (let line = input.next(); line !== null; line = input.next()) {
+        if (performance.now() - turnStart > MAX_TURN_MS) {
+          await Bun.sleep(0);
+          this.checkForSleep();
+          if (this.stopped || run !== this.streamRuns[id]) return;
+          turnStart = performance.now();
+        }
         if (line === MARKER_LINE) {
           compressed = true;
           continue;
@@ -426,6 +439,7 @@ export class FleetCollector {
           void this.pingNode(id);
         }
       }
+      turnEnd = performance.now();
     }
   }
 
