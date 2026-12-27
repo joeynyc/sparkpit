@@ -1,6 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { redactSecrets } from "./redact";
-import { assertSafeSshHost, readCapped, shellQuote, sshCommandArgs, withRemoteDeadline } from "./ssh";
+import { assertSafeSshHost, readCapped, type runSsh, shellQuote, sshCommandArgs, withRemoteDeadline } from "./ssh";
 
 function streamOf(...chunks: string[]): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
@@ -66,6 +69,63 @@ describe("remote deadline wrapper", () => {
     const printed = Bun.spawnSync(["sh", "-c", wrapped.slice(prefix.length)]).stdout.toString();
     expect(printed).toBe("it's 2\n");
   });
+});
+
+describe("what an ssh exit says about the command", () => {
+  let bin = "";
+
+  beforeAll(() => {
+    bin = mkdtempSync(path.join(tmpdir(), "sparkpit-ssh-"));
+    // The host name picks the ending.
+    const script = `#!/bin/sh
+while [ "$1" != "--" ]; do shift; done
+case $2 in
+  failed.invalid) exit 3;;
+  deadline.invalid) sleep 0.2; exit 124;;
+  lost.invalid) echo partial; echo "Connection closed by remote host." >&2; exit 255;;
+  flood.invalid) head -c 300000 /dev/zero; exec sleep 60;;
+  hung.invalid) echo partial; sleep 12 & exec sleep 60;;
+esac
+`;
+    writeFileSync(path.join(bin, "ssh"), script);
+    chmodSync(path.join(bin, "ssh"), 0o755);
+  });
+  afterAll(() => rmSync(bin, { recursive: true, force: true }));
+
+  // In a child process, because Bun looks programs up in the PATH it was started with. The reserved
+  // `.invalid` names resolve nowhere, so not even a mistake here could reach a real host.
+  async function run(host: string, timeoutMs: number): Promise<Awaited<ReturnType<typeof runSsh>>> {
+    const code = `import { runSsh } from "./ssh"; console.log(JSON.stringify(await runSsh("${host}", "x", ${timeoutMs})))`;
+    const child = Bun.spawn([process.execPath, "-e", code], {
+      cwd: import.meta.dir,
+      env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` },
+      stdout: "pipe",
+    });
+    return JSON.parse(await new Response(child.stdout).text());
+  }
+
+  test("a status that came from the node is the command's own", async () => {
+    const failed = await run("failed.invalid", 5000);
+    expect(failed).toMatchObject({ exitCode: 3, timedOut: false });
+    expect(failed.outcome).toBeUndefined();
+    const deadline = await run("deadline.invalid", 100);
+    expect(deadline).toMatchObject({ exitCode: 124, timedOut: true });
+    expect(deadline.outcome).toBeUndefined();
+  });
+
+  test("a lost connection leaves the outcome unknown and keeps the output so far", async () => {
+    expect(await run("lost.invalid", 5000)).toMatchObject({ exitCode: 255, stdout: "partial\n", outcome: "unknown" });
+  });
+
+  test("a client killed for too much output does not pass its exit status off as the command's", async () => {
+    expect(await run("flood.invalid", 5000)).toMatchObject({ truncated: true, timedOut: false, outcome: "unknown" });
+  });
+
+  test("a connection that never answers is given up on, even if something still holds its output open", async () => {
+    const hung = await run("hung.invalid", 100);
+    expect(hung).toMatchObject({ timedOut: true, outcome: "unknown", stdout: "partial\n" });
+    expect(hung.durationMs).toBeLessThan(10_000);
+  }, 20_000);
 });
 
 describe("redactSecrets", () => {
