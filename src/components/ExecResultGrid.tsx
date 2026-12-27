@@ -1,5 +1,6 @@
 import { RotateCw } from "lucide-react";
 import type { ExecResult, NodeId, NodeSnapshot } from "../../shared/types";
+import { caveats } from "../utils/outcome";
 
 interface ExecResultGridProps {
   nodes: Record<NodeId, NodeSnapshot>;
@@ -11,13 +12,11 @@ interface ExecResultGridProps {
 }
 
 function statusText(result: ExecResult): string {
-  if (result.outcome === "not-run") return "NOT RUN";
-  return [
-    result.outcome === "unknown" ? `OUTCOME UNKNOWN · SSH EXIT ${result.exitCode}` : `EXIT ${result.exitCode}`,
-    `${result.durationMs}ms`,
-    result.timedOut && "TIMED OUT",
-    result.truncated && "OUTPUT TRUNCATED",
-  ].filter(Boolean).join(" · ");
+  const notes = caveats(result);
+  // An exit status is the command's own only without an `outcome`.
+  if (!result.outcome) notes.unshift(`EXIT ${result.exitCode}`);
+  if (result.outcome !== "not-run") notes.push(`${result.durationMs}ms`);
+  return notes.join(" · ");
 }
 
 /** One box per target: its result, that it is still running, or that nobody knows whether it ran. */
@@ -27,7 +26,7 @@ export function ExecResultGrid({ nodes, sentTo, results, running }: ExecResultGr
     <div className="fleet-grid">
       {sentTo.map((id) => {
         const r = results.find((result) => result.nodeId === id);
-        const ok = r?.exitCode === 0 && !r.timedOut && !r.truncated;
+        const ok = r?.exitCode === 0 && caveats(r).length === 0;
         const color = !r || r.outcome === "unknown" ? "var(--amber)" : ok ? "var(--spark0)" : "var(--crimson)";
         return (
           <div key={id} className="telemetry-box">

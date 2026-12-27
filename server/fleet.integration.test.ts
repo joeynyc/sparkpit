@@ -416,6 +416,25 @@ test(
   TEST_TIMEOUT_MS
 );
 
+test(
+  "logs, scans and container actions say when ssh failed",
+  async () => {
+    const fleet = await startFleet(1, "ring");
+    writeFileSync(path.join(fleet.stateDir, `drop-${fleet.hosts[0]}`), "");
+    const node = fleet.ids[0];
+    const failed = { exitCode: 255, outcome: "unknown", timedOut: false, truncated: false };
+    const reason = expect.stringContaining("Connection timed out");
+
+    const logs = await fleet.api(`/api/containers/logs?node=${node}&name=web`);
+    expect(await logs.json()).toMatchObject({ ...failed, logs: reason });
+    const scan = await fleet.api(`/api/storage/analyze?node=${node}`);
+    expect(await scan.json()).toMatchObject({ ...failed, output: reason });
+    const action = await fleet.api("/api/containers/action", { nodeId: node, name: "web", action: "restart" });
+    expect(await action.json()).toMatchObject({ ...failed, stderr: reason });
+  },
+  TEST_TIMEOUT_MS
+);
+
 for (const signal of ["SIGTERM", "SIGKILL"] as const) {
   test(
     `the page's client keeps what arrived when the server gets ${signal} mid-run`,
@@ -431,7 +450,10 @@ for (const signal of ["SIGTERM", "SIGKILL"] as const) {
       try {
         for await (const batch of execOnNodes(fleet.ids, "hostname # cut")) {
           arrived.push(...batch);
-          if (arrived.length === 2) fleet.stop(signal);
+          if (arrived.length < 2) continue;
+          // The held node may be slower to start than the others are to finish.
+          await until("every node to have the command", async () => fleet.received("cut").length === fleet.ids.length);
+          fleet.stop(signal);
         }
       } catch (err) {
         error = err;

@@ -84,6 +84,7 @@ case $2 in
   deadline.invalid) sleep 0.2; exit 124;;
   lost.invalid) echo partial; echo "Connection closed by remote host." >&2; exit 255;;
   flood.invalid) head -c 300000 /dev/zero; exec sleep 60;;
+  held.invalid) echo done; sleep 12 & exit 0;;
   hung.invalid) echo partial; sleep 12 & exec sleep 60;;
 esac
 `;
@@ -120,6 +121,12 @@ esac
   test("a client killed for too much output does not pass its exit status off as the command's", async () => {
     expect(await run("flood.invalid", 5000)).toMatchObject({ truncated: true, timedOut: false, outcome: "unknown" });
   });
+
+  test("an exit status that did arrive counts, even if something still holds the output open", async () => {
+    const held = await run("held.invalid", 100);
+    expect(held).toMatchObject({ exitCode: 0, timedOut: false, stdout: "done\n" });
+    expect(held.outcome).toBeUndefined();
+  }, 20_000);
 
   test("a connection that never answers is given up on, even if something still holds its output open", async () => {
     const hung = await run("hung.invalid", 100);

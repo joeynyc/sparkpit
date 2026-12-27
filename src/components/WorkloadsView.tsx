@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ExecResult, NodeId, NodeSnapshot } from "../../shared/types";
 import { api, errorMessage, postJson } from "../api";
 import { formatBytes } from "../utils/format";
+import { actionProblem, type Ending, outputText, requestProblem } from "../utils/outcome";
 
 interface WorkloadsViewProps {
   nodes: Record<NodeId, NodeSnapshot>;
@@ -44,16 +45,12 @@ export function WorkloadsView({ nodes }: WorkloadsViewProps) {
 
   const runAction = async (nodeId: NodeId, name: string, action: ContainerAction) => {
     setBusy(true);
+    const what = `docker ${action} ${name} on ${nodes[nodeId].label}`;
     try {
       const res = await postJson<ExecResult>("/api/containers/action", { nodeId, name, action });
-      // docker reports failures on stdout here (stderr is merged) with a non-zero exit.
-      setActionError(
-        res.exitCode === 0
-          ? null
-          : `docker ${action} ${name} on ${nodes[nodeId].label} failed: ${res.stdout.trim() || `exit ${res.exitCode}`}`
-      );
+      setActionError(actionProblem(what, res));
     } catch (err) {
-      setActionError(`docker ${action} ${name} on ${nodes[nodeId].label} failed: ${errorMessage(err)}`);
+      setActionError(requestProblem(what, err));
     } finally {
       setBusy(false);
     }
@@ -64,11 +61,10 @@ export function WorkloadsView({ nodes }: WorkloadsViewProps) {
     setLogDrawer(request);
     let logs: string;
     try {
-      const res = await api<{ logs: string; truncated: boolean }>(
+      const res = await api<Ending & { logs: string }>(
         `/api/containers/logs?node=${encodeURIComponent(nodeId)}&name=${encodeURIComponent(name)}&tail=180`
       );
-      const note = res.truncated ? "\n\n[output truncated]" : "";
-      logs = (res.logs || "(no log output)") + note;
+      logs = outputText(res.logs, res, "(no log output)");
     } catch (err) {
       logs = `Could not fetch logs: ${errorMessage(err)}`;
     }

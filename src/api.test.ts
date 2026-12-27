@@ -87,7 +87,7 @@ test("a line that is not a result is skipped without losing the others", async (
 });
 
 test("only a status sent before any command starts counts as a refusal", async () => {
-  for (const status of [400, 401, 403]) {
+  for (const status of [400, 401, 403, 413]) {
     serverAnswers(Response.json({ error: "command required" }, { status }));
     const { batches, error } = await run();
     expect(batches).toEqual([]);

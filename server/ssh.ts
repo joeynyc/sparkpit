@@ -147,7 +147,7 @@ export async function runSsh(
     stderr: err.text,
     durationMs,
     truncated: out.truncated || err.truncated,
-    timedOut: backstop.signal.aborted || (TIMEOUT_EXIT_CODES.includes(exitCode) && durationMs >= timeoutMs),
+    timedOut: (backstop.signal.aborted && proc.signalCode !== null) || (TIMEOUT_EXIT_CODES.includes(exitCode) && durationMs >= timeoutMs),
     // `stop` kills only the client, so its exit status says nothing about the command either.
     ...(proc.signalCode || exitCode === SSH_ERROR_EXIT_CODE ? { outcome: "unknown" } : {}),
   };

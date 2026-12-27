@@ -58,6 +58,6 @@ test("ran and failed, never started, and unknown are told apart", () => {
   expect(failed).toContain("|EXIT 3 · 7ms|");
   expect(busy).toContain("|NOT RUN|");
   expect(busy).toContain("already has 4 commands running");
-  expect(lost).toContain("|OUTCOME UNKNOWN · SSH EXIT 137 · 35000ms · TIMED OUT|");
+  expect(lost).toContain("|OUTCOME UNKNOWN · SSH EXIT 137 · TIMED OUT · 35000ms|");
   expect(lost).toContain("out\n");
 });

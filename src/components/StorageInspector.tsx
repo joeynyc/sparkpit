@@ -2,6 +2,7 @@ import { HardDrive, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { NodeId, NodeSnapshot } from "../../shared/types";
 import { api, errorMessage } from "../api";
+import { type Ending, outputText } from "../utils/outcome";
 
 interface StorageScan {
   nodeId: NodeId;
@@ -17,9 +18,8 @@ export function useStorageScan() {
     setScan(request);
     let output: string;
     try {
-      const res = await api<{ output: string; timedOut: boolean }>(`/api/storage/analyze?node=${nodeId}`);
-      const note = res.timedOut ? "\n\n[scan timed out; results are partial]" : "";
-      output = (res.output || "(no output)") + note;
+      const res = await api<Ending & { output: string }>(`/api/storage/analyze?node=${nodeId}`);
+      output = outputText(res.output, res, "(no output)");
     } catch (err) {
       output = `Scan failed: ${errorMessage(err)}`;
     }

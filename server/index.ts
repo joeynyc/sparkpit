@@ -249,6 +249,8 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
       logs: res.stdout || res.stderr,
       exitCode: res.exitCode,
       truncated: res.truncated,
+      timedOut: res.timedOut,
+      outcome: res.outcome,
     });
   }
 
@@ -283,7 +285,10 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
       nodeId: nodeParam,
       output: res.stdout || res.stderr,
       durationMs: res.durationMs,
+      exitCode: res.exitCode,
+      truncated: res.truncated,
       timedOut: res.timedOut,
+      outcome: res.outcome,
     });
   }
 

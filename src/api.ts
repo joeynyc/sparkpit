@@ -3,10 +3,14 @@ import { EXEC_STREAM_TYPE, type ExecResult, type NodeId } from "../shared/types"
 /** The server refused the request before acting on it. */
 export class RefusedError extends Error {}
 
+// Everything else, such as a 5xx that may come from a proxy, leaves open whether the server acted.
+const REFUSED_STATUSES = [400, 401, 403, 413, 429];
+
 async function readJson<T>(res: Response): Promise<T> {
   const body = (await res.json().catch(() => null)) as (T & { error?: string }) | null;
   if (!res.ok || body === null) {
-    throw new Error(body?.error ?? `Request failed (${res.status} ${res.statusText})`);
+    const message = body?.error ?? `Request failed (${res.status} ${res.statusText})`;
+    throw REFUSED_STATUSES.includes(res.status) ? new RefusedError(message) : new Error(message);
   }
   return body;
 }
@@ -23,10 +27,6 @@ export function postJson<T>(path: string, payload: unknown): Promise<T> {
     body: JSON.stringify(payload),
   });
 }
-
-// The checks made before any command starts. Not 429: a server from before streaming sends it
-// when one node is busy, after starting the command on the others. A 5xx can come from a proxy.
-const REFUSED_STATUSES = [400, 401, 403];
 
 // The server stops waiting for any node after 35 s, so a longer silence means that it is gone. The browser
 // may never be told: Vite's dev proxy, for one, keeps its side open when the server dies.
@@ -57,8 +57,9 @@ export async function* execOnNodes(nodes: NodeId[], command: string): AsyncGener
       body: JSON.stringify({ nodes, command }),
       signal: silence.signal,
     });
-    if (REFUSED_STATUSES.includes(res.status)) {
-      throw new RefusedError(await readJson<string>(res).catch(errorMessage));
+    if (res.status === 429) {
+      // Only from a server without streaming, which may have started the command on the nodes that were not busy.
+      throw new Error(await readJson<string>(res).catch(errorMessage));
     }
     if (!res.body || res.headers.get("content-type") !== EXEC_STREAM_TYPE) {
       // An error, or a server from before streaming, which answers once with everything.
