@@ -4,10 +4,11 @@ import { errorMessage, postJson } from "./api";
 export type ContainerAction = "start" | "stop" | "restart";
 export type ContainerRef = Pick<ContainerInfo, "id" | "name">;
 
-/** The server runs at most 4 commands per Spark at once; one stays free for logs and scans. */
-const MAX_PER_NODE = 3;
-/** Browsers open 6 connections to a server and silently hold back further requests; 2 stay free for the rest. */
-const MAX_TOTAL = 4;
+/**
+ * On all Sparks together. Browsers open 6 connections to a server and silently hold back further requests, so this
+ * leaves room for a command, a disk scan and logs. The server runs 4 commands per Spark, so one stays free there too.
+ */
+const MAX_RUNNING = 3;
 
 interface ActionsState {
   /** The containers with an action in progress, per node. A node's list changes only with its own actions. */
@@ -16,10 +17,9 @@ interface ActionsState {
   failures: Record<string, string>;
 }
 
-/** Whether no further action may start on the node. Nothing is queued: a click acts at once or not at all. */
-export function atLimit(running: ActionsState["running"], nodeId: NodeId): boolean {
-  const total = Object.values(running).reduce((sum, acting) => sum + acting.length, 0);
-  return total >= MAX_TOTAL || (running[nodeId]?.length ?? 0) >= MAX_PER_NODE;
+/** Whether no further action may start. Nothing is queued: a click acts at once or not at all. */
+export function atLimit(running: ActionsState["running"]): boolean {
+  return Object.values(running).flat().length >= MAX_RUNNING;
 }
 
 /** Whether an action is in progress on the container. It may have been renamed, or replaced by one of the same name. */
@@ -45,7 +45,7 @@ export class ContainerActions {
     const { name } = container;
     const before = this.state.running;
     const acting = before[nodeId] ?? [];
-    if (isActing(acting, container) || atLimit(before, nodeId)) return;
+    if (isActing(acting, container) || atLimit(before)) return;
     this.update({ running: { ...before, [nodeId]: [...acting, container] } });
 
     let problem: string | null;

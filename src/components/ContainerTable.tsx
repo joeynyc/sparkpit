@@ -18,7 +18,7 @@ interface ContainerRowProps extends ContainerInfo, RowActions {
   accent: string;
   /** An action on this container is in progress. */
   acting: boolean;
-  /** No further action may start on this Spark for now. */
+  /** No further action may start for now. */
   full: boolean;
 }
 
@@ -143,6 +143,7 @@ interface ContainerTableProps extends RowActions {
 export function ContainerTable({ nodes, running, kept, count, long, ...rest }: ContainerTableProps) {
   const scroller = useRef<HTMLDivElement>(null);
   const { missed, onClickCapture } = useSettledClicks(scroller);
+  const full = atLimit(running);
   // Building thousands of rows takes a while, so a long list adds one Spark at a time.
   const [ready, setReady] = useState(1);
   const drawn = long ? Math.min(ready, nodes.length) : nodes.length;
@@ -180,7 +181,7 @@ export function ContainerTable({ nodes, running, kept, count, long, ...rest }: C
             containers={containers}
             kept={kept?.[id]}
             acting={running[id] ?? NONE}
-            full={atLimit(running, id)}
+            full={full}
             {...rest}
           />
         ))}
