@@ -25,6 +25,10 @@ const AGENT_SOURCE = new URL("./agent.py", import.meta.url);
 const TICK_MS = 250;
 const LOCAL_HOST_SAMPLE_INTERVAL_MS = 1000;
 const RECONNECT_DELAY_MS = 2500;
+/** The delay doubles up to this while a node refuses the login: each try is logged there and can get this computer banned. */
+const REFUSED_LOGIN_DELAY_MS = 30_000;
+/** What ssh prints when a server, or a jump host, accepts none of the user's keys. */
+const REFUSED_LOGIN = /Permission denied \(|Too many authentication failures/;
 /** A stream that kept reporting this long was healthy, so it is reopened without the delay. */
 const HEALTHY_STREAM_MS = 10_000;
 /** The clock moved this far between two checks: this computer slept, and its connections are presumed dead. */
@@ -321,6 +325,7 @@ export class FleetCollector {
   /** Runs the agent on a node until the collector stops or the stream is replaced, reconnecting on failure. */
   private async streamNode(id: NodeId): Promise<void> {
     const run = this.streamRuns[id];
+    let retryDelay = RECONNECT_DELAY_MS;
     while (!this.stopped && run === this.streamRuns[id]) {
       this.streamStartedAt[id] = performance.now();
       // The script arrives on stdin, so it never appears in the node's process list.
@@ -341,9 +346,13 @@ export class FleetCollector {
       this.silentTicks.delete(id);
 
       const reason = stderr.text.trim().split("\n").pop() || `exit code ${exitCode}`;
-      this.markOffline(id, `SSH stream ended (${reason}). Reconnecting...`);
       const reportedFor = this.lastSampleAt[id] - this.streamStartedAt[id]; // negative without a sample
-      if (reportedFor < HEALTHY_STREAM_MS) await Bun.sleep(RECONNECT_DELAY_MS);
+      const refused = exitCode === 255 && reportedFor < 0 && REFUSED_LOGIN.test(stderr.text);
+      if (!refused) retryDelay = RECONNECT_DELAY_MS;
+      const next = refused ? `Trying again in ${retryDelay / 1000} s...` : "Reconnecting...";
+      this.markOffline(id, `SSH stream ended (${reason}). ${next}`);
+      if (reportedFor < HEALTHY_STREAM_MS) await Bun.sleep(retryDelay);
+      if (refused) retryDelay = Math.min(retryDelay * 2, REFUSED_LOGIN_DELAY_MS);
     }
   }
 
