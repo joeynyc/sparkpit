@@ -7,6 +7,7 @@ import {
   type NodeId,
   type NodeUpdate,
   type ServerMessage,
+  type StorageReport,
 } from "../shared/types";
 import { FleetBusyError, FleetCollector } from "./collector";
 import { NODES, NODE_IDS, SERVER_PORT } from "./config";
@@ -20,12 +21,15 @@ import {
   tokenMatches,
 } from "./security";
 import { sshTerminalArgs } from "./ssh";
+import { STORAGE_SCAN, storageReport } from "./storage-scan";
 import { execTargets, isConfiguredNode } from "./targets";
 
 const DIST_DIR = path.resolve(import.meta.dir, "../dist");
 const MAX_TERMINALS = 8;
 const MAX_COMMAND_LENGTH = 4096;
 const EXEC_TIMEOUT_MS = 30_000;
+const SCAN_TIMEOUT_MS = 25_000;
+const SCAN_REPORT_INTERVAL_MS = 100;
 const MAX_REQUEST_BODY_BYTES = 64 * 1024;
 const MAX_WS_BACKLOG_BYTES = 4 * 1024 * 1024;
 
@@ -183,6 +187,60 @@ function streamExec(targets: readonly NodeId[], command: string): ReadableStream
   });
 }
 
+/**
+ * Scans a node's disk. A client that takes a stream also gets what was found so far, as JSON lines that each
+ * replace the one before; a quick scan has none, and answers with plain JSON. The scan ends when the client leaves.
+ */
+async function analyzeStorage(req: Request, nodeId: NodeId): Promise<Response> {
+  const encoder = new TextEncoder();
+  let lines!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      lines = controller;
+    },
+  });
+  const send = (report: StorageReport) => {
+    if (!req.signal.aborted) lines.enqueue(encoder.encode(`${JSON.stringify(report)}\n`));
+  };
+
+  const streaming = Promise.withResolvers<null>();
+  let latest = { stdout: "", stderr: "" };
+  let timer: Timer | undefined;
+  const scan = collector
+    .execOnNode(nodeId, STORAGE_SCAN, SCAN_TIMEOUT_MS, {
+      signal: req.signal,
+      onOutput(stdout, stderr) {
+        latest = { stdout, stderr };
+        timer ??= setTimeout(() => {
+          timer = undefined;
+          send({ running: true, output: storageReport(latest.stdout, latest.stderr) });
+          streaming.resolve(null);
+        }, SCAN_REPORT_INTERVAL_MS);
+      },
+    })
+    .finally(() => clearTimeout(timer))
+    .then((res) => ({
+      nodeId,
+      output: storageReport(res.stdout, res.stderr),
+      durationMs: res.durationMs,
+      exitCode: res.exitCode,
+      truncated: res.truncated,
+      timedOut: res.timedOut,
+      outcome: res.outcome,
+    }));
+
+  const wantsStream = req.headers.get("accept") === EXEC_STREAM_TYPE;
+  const quick = await (wantsStream ? Promise.race([scan, streaming.promise]) : scan);
+  if (quick) return json(quick);
+  scan
+    .then((report) => {
+      send(report);
+      lines.close();
+    })
+    .catch((err) => lines.error(err)); // does nothing if the client has left
+  return respond(body, 200, { "Content-Type": EXEC_STREAM_TYPE, "Cache-Control": "no-store" });
+}
+
 async function handleApi(req: Request, url: URL): Promise<Response> {
   const route = `${req.method} ${url.pathname}`;
 
@@ -271,25 +329,7 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
   if (route === "GET /api/storage/analyze") {
     const nodeParam = url.searchParams.get("node");
     if (!isValidNodeId(nodeParam)) return json({ error: "invalid node" }, 400);
-    const res = await collector.execOnNode(
-      nodeParam,
-      [
-        "echo '=== TOP HOME DIRECTORIES ==='",
-        "du -h --max-depth=2 ~ 2>/dev/null | sort -hr | head -n 16",
-        "echo '=== DOCKER DISK ==='",
-        "docker system df 2>/dev/null || true",
-      ].join("; "),
-      25000
-    );
-    return json({
-      nodeId: nodeParam,
-      output: res.stdout || res.stderr,
-      durationMs: res.durationMs,
-      exitCode: res.exitCode,
-      truncated: res.truncated,
-      timedOut: res.timedOut,
-      outcome: res.outcome,
-    });
+    return analyzeStorage(req, nodeParam);
   }
 
   return json({ error: "not found" }, 404);

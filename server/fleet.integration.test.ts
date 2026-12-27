@@ -14,8 +14,9 @@ import {
   type FleetStatePayload,
   type NodeId,
   type ServerMessage,
+  type StorageReport,
 } from "../shared/types";
-import { execOnNodes, RefusedError } from "../src/api";
+import { execOnNodes, RefusedError, scanStorage } from "../src/api";
 
 const REPO = path.resolve(import.meta.dir, "..");
 const TOKEN = "fleet-integration-test-token-0123456789";
@@ -435,16 +436,72 @@ test(
   TEST_TIMEOUT_MS
 );
 
+/** Points the page's own client, which asks for relative URLs, at a fleet. Returns the undo. */
+function browse(fleet: Fleet): () => void {
+  const realFetch = globalThis.fetch;
+  const spy = spyOn(globalThis, "fetch").mockImplementation(((url: string, init?: RequestInit) =>
+    realFetch(fleet.url(url), { ...init, headers: { ...init?.headers, ...fleet.headers } })) as typeof fetch);
+  return () => spy.mockRestore();
+}
+
+test(
+  "a disk scan reports what it found so far, then the same as a client that does not stream",
+  async () => {
+    const fleet = await startFleet(1, "ring");
+    const node = fleet.ids[0];
+    const plain: StorageReport = await (await fleet.api(`/api/storage/analyze?node=${node}`)).json();
+    const release = fleet.hold(0);
+    const leavePage = browse(fleet);
+    const reports: StorageReport[] = [];
+    try {
+      for await (const report of scanStorage(node, new AbortController())) {
+        reports.push(report);
+        if (report.output.includes("/models")) release();
+      }
+    } finally {
+      leavePage();
+    }
+    const found = reports.find((report) => report.output.includes("/models"));
+    expect(found?.running).toBe(true);
+    expect(found?.output).toContain("SO FAR");
+    expect(reports.at(-1)).toMatchObject({ exitCode: 0, timedOut: false, output: plain.output });
+    expect(reports.at(-1)?.running).toBeUndefined();
+  },
+  TEST_TIMEOUT_MS
+);
+
+test(
+  "a disk scan ends when its client leaves, streaming or not",
+  async () => {
+    const fleet = await startFleet(1, "ring");
+    fleet.hold(0);
+    // The node takes four at a time and answers none, so each round gets there only if the one before has ended.
+    for (const [round, accept] of [EXEC_STREAM_TYPE, "*/*", EXEC_STREAM_TYPE].entries()) {
+      const client = new AbortController();
+      const scans = Array.from({ length: 4 }, () =>
+        fleet
+          .api(`/api/storage/analyze?node=${fleet.ids[0]}`, undefined, { headers: { Accept: accept }, signal: client.signal })
+          .then((res) => res.text())
+      );
+      const left = Promise.allSettled(scans);
+      await until("four scans to reach the node", async () => fleet.received("du -h").length === 4 * (round + 1));
+      // Long enough for the streams to start.
+      await Bun.sleep(300);
+      client.abort();
+      for (const scan of await left) expect(scan.status).toBe("rejected");
+      await Bun.sleep(500);
+    }
+  },
+  TEST_TIMEOUT_MS
+);
+
 for (const signal of ["SIGTERM", "SIGKILL"] as const) {
   test(
     `the page's client keeps what arrived when the server gets ${signal} mid-run`,
     async () => {
       const fleet = await startFleet(3, "ring");
       const release = fleet.hold(1);
-      // The page asks for a relative URL; everything else is its own code.
-      const realFetch = globalThis.fetch;
-      const spy = spyOn(globalThis, "fetch").mockImplementation(((url: string, init?: RequestInit) =>
-        realFetch(fleet.url(url), { ...init, headers: { ...init?.headers, ...fleet.headers } })) as typeof fetch);
+      const leavePage = browse(fleet);
       const arrived: ExecResult[] = [];
       let error: unknown;
       try {
@@ -458,7 +515,7 @@ for (const signal of ["SIGTERM", "SIGKILL"] as const) {
       } catch (err) {
         error = err;
       } finally {
-        spy.mockRestore();
+        leavePage();
         release();
       }
       // The held node did start the command, so its missing result must not pass for a refusal.

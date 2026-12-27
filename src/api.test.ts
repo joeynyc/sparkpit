@@ -1,6 +1,6 @@
 import { afterEach, expect, jest, spyOn, test } from "bun:test";
-import { EXEC_STREAM_TYPE, type ExecResult } from "../shared/types";
-import { execOnNodes, RefusedError } from "./api";
+import { EXEC_STREAM_TYPE, type ExecResult, type StorageReport } from "../shared/types";
+import { execOnNodes, RefusedError, scanStorage } from "./api";
 
 const result = (nodeId: string, stdout = "ok\n"): ExecResult => ({
   nodeId,
@@ -140,4 +140,36 @@ test("a server that goes silent without closing the connection is given up on", 
     jest.useRealTimers();
     server.stop(true);
   }
+});
+
+async function scan(): Promise<{ reports: StorageReport[]; error?: unknown }> {
+  const reports: StorageReport[] = [];
+  try {
+    for await (const report of scanStorage("a", new AbortController())) reports.push(report);
+  } catch (error) {
+    return { reports, error };
+  }
+  return { reports };
+}
+
+test("a disk scan that is cut off keeps what was found and does not pass for a finished one", async () => {
+  const found = new TextEncoder().encode(`${JSON.stringify({ running: true, output: "5G\t/home" })}\n{"output":"9`);
+  // A connection can end with an error, or as if all had been said.
+  for (const failure of [new TypeError("network error"), undefined]) {
+    serverAnswers(streamed([found], failure));
+    const { reports, error } = await scan();
+    expect(reports).toEqual([{ running: true, output: "5G\t/home" }]);
+    expect(error).toBeInstanceOf(Error);
+    restoreFetch?.();
+  }
+});
+
+test("a disk scan takes a single JSON answer, and the server's reason for refusing", async () => {
+  serverAnswers(Response.json({ output: "9G\t/home", timedOut: false }));
+  expect(await scan()).toEqual({ reports: [{ output: "9G\t/home", timedOut: false }] });
+  restoreFetch?.();
+  serverAnswers(Response.json({ error: "SPARK-01 already has 4 commands running" }, { status: 429 }));
+  const { reports, error } = await scan();
+  expect(reports).toEqual([]);
+  expect((error as Error).message).toContain("already has 4 commands");
 });

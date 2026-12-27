@@ -47,13 +47,14 @@ interface CappedText {
 /**
  * Drains a stream but keeps at most `maxBytes`. `onOverflow` fires once when
  * the cap is hit so the caller can stop the producer. `giveUp` ends the read
- * early with what has arrived.
+ * early with what has arrived. `onChunk` gets each chunk that is kept whole.
  */
 export async function readCapped(
   stream: ReadableStream<Uint8Array>,
   maxBytes: number,
   onOverflow?: () => void,
-  giveUp?: AbortSignal
+  giveUp?: AbortSignal,
+  onChunk?: (chunk: Uint8Array) => void
 ): Promise<CappedText> {
   const reader = stream.getReader();
   giveUp?.addEventListener("abort", () => void reader.cancel());
@@ -73,6 +74,7 @@ export async function readCapped(
     } else {
       chunks.push(value);
       size += value.byteLength;
+      onChunk?.(value);
     }
   }
   return { text: new TextDecoder().decode(Buffer.concat(chunks)), truncated };
@@ -88,6 +90,14 @@ interface SshRunResult {
   timedOut: boolean;
   /** No exit status came back from the node. */
   outcome?: "unknown";
+}
+
+/** For a caller that follows a command while it runs, and may leave before its end. */
+export interface Follower {
+  /** Gives the command up. The node learns of it only by the end of the command's stdin, which is open until then. */
+  signal: AbortSignal;
+  /** Called as output arrives, with all of it so far. */
+  onOutput(stdout: string, stderr: string): void;
 }
 
 const REMOTE_KILL_GRACE_SEC = 2;
@@ -115,11 +125,12 @@ export function withRemoteDeadline(command: string, timeoutMs: number): string {
 export async function runSsh(
   host: string,
   remoteCommand: string,
-  timeoutMs: number
+  timeoutMs: number,
+  follower?: Follower
 ): Promise<SshRunResult> {
   const started = Date.now();
   const proc = Bun.spawn(sshCommandArgs(host, withRemoteDeadline(remoteCommand, timeoutMs)), {
-    stdin: "ignore",
+    stdin: follower ? "pipe" : "ignore",
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -127,15 +138,27 @@ export async function runSsh(
   const stop = () => proc.kill("SIGKILL");
   // Only reached if the connection hangs; normally the node enforces the deadline.
   const backstop = new AbortController();
-  const timer = setTimeout(() => {
+  const giveUp = () => {
     stop();
     // A multiplexed client lends its output pipes to the shared connection, which can keep them open after its death.
     backstop.abort();
-  }, timeoutMs + LOCAL_BACKSTOP_MS);
+  };
+  const timer = setTimeout(giveUp, timeoutMs + LOCAL_BACKSTOP_MS);
+  follower?.signal.addEventListener("abort", giveUp);
+
+  const soFar = { stdout: "", stderr: "" };
+  const follow = (name: keyof typeof soFar) => {
+    if (!follower) return undefined;
+    const decoder = new TextDecoder();
+    return (chunk: Uint8Array) => {
+      soFar[name] += decoder.decode(chunk, { stream: true });
+      follower.onOutput(soFar.stdout, soFar.stderr);
+    };
+  };
 
   const [out, err, exitCode] = await Promise.all([
-    readCapped(proc.stdout, MAX_EXEC_OUTPUT_BYTES, stop, backstop.signal),
-    readCapped(proc.stderr, MAX_EXEC_OUTPUT_BYTES, stop, backstop.signal),
+    readCapped(proc.stdout, MAX_EXEC_OUTPUT_BYTES, stop, backstop.signal, follow("stdout")),
+    readCapped(proc.stderr, MAX_EXEC_OUTPUT_BYTES, stop, backstop.signal, follow("stderr")),
     proc.exited,
   ]);
   clearTimeout(timer);

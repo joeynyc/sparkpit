@@ -19,7 +19,7 @@ import { NODES, NODE_IDS } from "./config";
 import { planProbe, probeCommand, ProbeError, probeResult } from "./fabric-probe";
 import { sampleLocalHost } from "./local-host";
 import { redactSecrets } from "./redact";
-import { readCapped, runSsh, sshCommandArgs } from "./ssh";
+import { type Follower, readCapped, runSsh, sshCommandArgs } from "./ssh";
 
 const AGENT_SOURCE = new URL("./agent.py", import.meta.url);
 const TICK_MS = 250;
@@ -365,7 +365,12 @@ export class FleetCollector {
   }
 
   /** Callers validate `id`: it must be a configured node. */
-  async execOnNode(id: NodeId, command: string, timeoutMs: number): Promise<ExecResult> {
+  async execOnNode(
+    id: NodeId,
+    command: string,
+    timeoutMs: number,
+    follower?: Follower
+  ): Promise<ExecResult> {
     if (this.activeExecs[id] >= MAX_CONCURRENT_EXECS_PER_NODE) {
       throw new FleetBusyError(
         `${this.nodes[id].label} already has ${MAX_CONCURRENT_EXECS_PER_NODE} commands running`
@@ -374,7 +379,7 @@ export class FleetCollector {
     const { sshHost } = NODES[id];
     this.activeExecs[id]++;
     try {
-      return { nodeId: id, sshHost, ...(await runSsh(sshHost, command, timeoutMs)) };
+      return { nodeId: id, sshHost, ...(await runSsh(sshHost, command, timeoutMs, follower)) };
     } finally {
       this.activeExecs[id]--;
     }

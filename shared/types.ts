@@ -221,5 +221,14 @@ export interface ExecResult {
   outcome?: "not-run" | "unknown";
 }
 
-/** Media type of `POST /api/exec` when asked to send each ExecResult as its own JSON line, in order of completion. */
+/** What a disk scan found: so far while `running`, then in all, with how the command ended. */
+export interface StorageReport extends Partial<Pick<ExecResult, "exitCode" | "timedOut" | "truncated" | "outcome">> {
+  output: string;
+  running?: true;
+}
+
+/**
+ * Media type of `POST /api/exec` when asked to send each ExecResult as its own JSON line, in order of completion,
+ * and of `GET /api/storage/analyze` when asked to report what it has found so far.
+ */
 export const EXEC_STREAM_TYPE = "application/x-ndjson";
