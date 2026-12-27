@@ -8,6 +8,7 @@
  *   FAKE_TOPOLOGY     ring (default), mesh or switch
  *   FAKE_INTERVAL_MS  telemetry period (default 1000)
  *   FAKE_STATE_DIR    optional; a file `drop-<host>` there takes that node offline,
+ *                     `hold-<host>` delays its one-shot answers until the file is gone,
  *                     and every one-shot command is recorded in `commands.log`
  */
 import { appendFileSync, existsSync } from "node:fs";
@@ -546,6 +547,7 @@ if (!TOPOLOGIES.includes(topology)) {
   await shell();
 } else {
   if (stateDir) appendFileSync(join(stateDir, "commands.log"), `${JSON.stringify({ host, command })}\n`);
+  while (stateDir && existsSync(join(stateDir, `hold-${host}`))) await Bun.sleep(20);
   const cmd = unwrap(command);
   const { text, exitCode } = answer(cmd);
   // A failing command writes to stderr; the caller's `2>&1` decides where that lands.

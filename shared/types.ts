@@ -214,4 +214,9 @@ export interface ExecResult {
   /** Output exceeded the server's cap and the command was stopped. */
   truncated: boolean;
   timedOut: boolean;
+  /** The command was never started on this node; `stderr` says why. */
+  notRun?: true;
 }
+
+/** Media type of `POST /api/exec` when asked to send each ExecResult as its own JSON line, in order of completion. */
+export const EXEC_STREAM_TYPE = "application/x-ndjson";
