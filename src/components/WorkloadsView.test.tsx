@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
+import { renderToStaticMarkup } from "react-dom/server";
 import { applyTick } from "../../shared/fleet-state";
 import type { ContainerInfo, FleetStatePayload, FleetTick, NodeSnapshot, NodeUpdate } from "../../shared/types";
-import { sameWorkloads } from "./WorkloadsView";
+import { needsLongLayout, sameWorkloads, WorkloadsView } from "./WorkloadsView";
 
 const container = (i: number): ContainerInfo => ({
   id: `c${i}`, name: `app-${i}`, image: "nginx:latest", state: "running", status: "Up 2 hours", ports: "",
@@ -43,4 +44,34 @@ test("a change to anything the tab shows renders it again", () => {
   expect(sameWorkloads(before, { nodes: {} })).toBe(false);
   expect(sameWorkloads({ nodes: {} }, before)).toBe(false);
   expect(sameWorkloads(before, { nodes: { "spark-2": before.nodes["spark-1"] } })).toBe(false);
+});
+
+test("every row of a Spark is in the page, in either layout", () => {
+  for (const [count, long] of [[300, false], [301, true]] as const) {
+    const html = renderToStaticMarkup(<WorkloadsView nodes={fleet(count).nodes} />);
+    expect(html.match(/>app-\d+</g)).toHaveLength(count);
+    expect(html.includes("data-table long")).toBe(long);
+  }
+});
+
+test("a small fleet shows all its Sparks at once", () => {
+  const node = fleet(3).nodes["spark-1"];
+  const html = renderToStaticMarkup(<WorkloadsView nodes={{ "spark-1": node, "spark-2": { ...node, id: "spark-2" } }} />);
+  expect(html.match(/>app-\d+</g)).toHaveLength(6);
+});
+
+test("the layout waits for Sparks that have not reported, and only for those", () => {
+  const spark = (count: number, reported = true) => ({
+    ...fleet(count).nodes["spark-1"],
+    topProcesses: reported ? [{ pid: 1, cpuPct: 0, rssBytes: 0, comm: "init", args: "init" }] : [],
+  });
+  expect(needsLongLayout([spark(0, false), spark(0, false)])).toBeUndefined();
+  expect(needsLongLayout([spark(200), spark(0, false)])).toBeUndefined();
+  expect(needsLongLayout([spark(200), spark(101)])).toBe(true);
+  expect(needsLongLayout([spark(301), spark(0, false)])).toBe(true);
+  expect(needsLongLayout([spark(200), spark(100)])).toBe(false);
+  expect(needsLongLayout([spark(0), spark(0)])).toBe(false);
+  // Reported, but docker or ps is slow or hung.
+  expect(needsLongLayout([spark(200), { ...spark(0), stale: { containers: null } }])).toBeUndefined();
+  expect(needsLongLayout([spark(200), { ...spark(0, false), stale: { topProcesses: null } }])).toBe(false);
 });

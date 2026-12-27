@@ -1,13 +1,8 @@
 import { FileText, Play, RotateCw, Square } from "lucide-react";
-import { memo } from "react";
+import { type CSSProperties, memo, useEffect, useState } from "react";
 import type { ContainerInfo, NodeId, NodeSnapshot } from "../../shared/types";
 
 export type ContainerAction = "start" | "stop" | "restart";
-
-export interface ContainerEntry {
-  node: NodeSnapshot;
-  container: ContainerInfo;
-}
 
 interface RowActions {
   busy: boolean;
@@ -81,16 +76,48 @@ const ContainerRow = memo(function ContainerRow({
   );
 });
 
+export const listedContainers = (containers: ContainerInfo[], onlyRunning: boolean) =>
+  onlyRunning ? containers.filter((c) => c.state === "running") : containers;
+
+type SparkRowsProps = RowActions & Pick<NodeSnapshot, "label" | "accent" | "containers"> & {
+  nodeId: NodeId;
+  onlyRunning: boolean;
+};
+
+/** One Spark's containers; renders only when that Spark's list changes. */
+const SparkRows = memo(function SparkRows({ containers, onlyRunning, ...row }: SparkRowsProps) {
+  const listed = listedContainers(containers, onlyRunning);
+  return (
+    <tbody style={{ "--rows": listed.length } as CSSProperties}>
+      {listed.map((container) => <ContainerRow key={container.id} {...row} {...container} />)}
+    </tbody>
+  );
+});
+
 interface ContainerTableProps extends RowActions {
-  rows: ContainerEntry[];
+  nodes: NodeSnapshot[];
+  onlyRunning: boolean;
+  /** Rows in the whole list. */
+  count: number;
+  /** Lets the browser skip Sparks that are off screen; see `.data-table.long`. */
+  long: boolean;
   /** Labels of the nodes whose list was not read yet; empty when there is none. */
   unread: string;
 }
 
-export function ContainerTable({ rows, unread, ...actions }: ContainerTableProps) {
+export function ContainerTable({ nodes, count, long, unread, ...rest }: ContainerTableProps) {
+  // Building thousands of rows takes a while, so a long list adds one Spark at a time.
+  const [ready, setReady] = useState(1);
+  const drawn = long ? Math.min(ready, nodes.length) : nodes.length;
+  useEffect(() => {
+    if (ready === nodes.length) return;
+    const timer = setTimeout(() => setReady(Math.min(ready + 1, nodes.length)));
+    return () => clearTimeout(timer);
+  }, [ready, nodes.length]);
+
   return (
     <div className="table-scroll">
-      <table className="data-table">
+      <table className={long ? "data-table long" : "data-table"}>
         <thead>
           <tr>
             <th>NODE</th>
@@ -102,25 +129,18 @@ export function ContainerTable({ rows, unread, ...actions }: ContainerTableProps
             <th className="controls">CONTROL</th>
           </tr>
         </thead>
-        <tbody>
-          {rows.map(({ node, container }) => (
-            <ContainerRow
-              key={`${node.id}-${container.id}`}
-              nodeId={node.id}
-              label={node.label}
-              accent={node.accent}
-              {...container}
-              {...actions}
-            />
-          ))}
-          {(rows.length === 0 || unread) && (
+        {nodes.slice(0, drawn).map(({ id, label, accent, containers }) => (
+          <SparkRows key={id} nodeId={id} label={label} accent={accent} containers={containers} {...rest} />
+        ))}
+        {(count === 0 || unread) && (
+          <tbody style={{ "--rows": 1 } as CSSProperties}>
             <tr>
               <td colSpan={7} className="empty">
                 {unread ? `Containers not read yet: ${unread}` : "No containers match the current filter."}
               </td>
             </tr>
-          )}
-        </tbody>
+          </tbody>
+        )}
       </table>
     </div>
   );
