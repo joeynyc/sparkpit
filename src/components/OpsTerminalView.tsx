@@ -9,6 +9,9 @@ import { ExecResultGrid } from "./ExecResultGrid";
 
 type TerminalFrame = { type: "output"; data: string } | { type: "exit"; code: number };
 
+/** Characters parsed between two acknowledgements, well below what the server lets a tab fall behind. */
+const ACK_EVERY = 32 * 1024;
+
 interface SshTerminalPaneProps {
   node: NodeSnapshot;
   onSocketChange: (id: NodeId, socket: WebSocket | undefined) => void;
@@ -46,7 +49,7 @@ function SshTerminalPane({ node, onSocketChange, onClose }: SshTerminalPaneProps
     term.open(el);
     fit.fit();
 
-    const ws = new WebSocket(`ws://${window.location.host}/ws/terminal?node=${encodeURIComponent(node.id)}`);
+    const ws = new WebSocket(`ws://${window.location.host}/ws/terminal?node=${encodeURIComponent(node.id)}&ack=1`);
     setStatus("connecting");
 
     const syncSize = () => {
@@ -54,6 +57,15 @@ function SshTerminalPane({ node, onSocketChange, onClose }: SshTerminalPaneProps
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
       }
+    };
+
+    // The server holds output back until earlier output is acknowledged. Counts are session totals.
+    let parsed = 0;
+    let acked = 0;
+    const acknowledge = () => {
+      if (parsed - acked < ACK_EVERY || ws.readyState !== WebSocket.OPEN) return;
+      acked = parsed;
+      ws.send(JSON.stringify({ type: "ack", data: parsed }));
     };
 
     ws.onopen = () => {
@@ -64,7 +76,11 @@ function SshTerminalPane({ node, onSocketChange, onClose }: SshTerminalPaneProps
     ws.onmessage = (ev) => {
       const frame = JSON.parse(ev.data) as TerminalFrame;
       if (frame.type === "output") {
-        term.write(frame.data);
+        const { length } = frame.data;
+        term.write(frame.data, () => {
+          parsed += length;
+          acknowledge();
+        });
       } else {
         term.writeln(`\r\n\x1b[31m[SSH session exited with code ${frame.code}]\x1b[0m`);
         setStatus("closed");

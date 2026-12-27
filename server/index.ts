@@ -21,6 +21,7 @@ import {
 } from "./security";
 import { sshTerminalArgs } from "./ssh";
 import { execTargets, isConfiguredNode } from "./targets";
+import { TerminalFlow } from "./terminal-flow";
 
 const DIST_DIR = path.resolve(import.meta.dir, "../dist");
 const MAX_TERMINALS = 8;
@@ -34,7 +35,10 @@ type WsData =
   | {
       kind: "terminal";
       nodeId: NodeId;
+      /** The browser acknowledges output. Tabs from older builds do not. */
+      acks: boolean;
       proc?: Bun.Subprocess;
+      flow?: TerminalFlow;
     };
 
 const policy = createAccessPolicy(SERVER_PORT, process.env.SPARKPIT_TOKEN || undefined);
@@ -395,7 +399,8 @@ const server = Bun.serve<WsData>({
       const nodeParam = url.searchParams.get("node");
       if (!isValidNodeId(nodeParam)) return respond("Invalid node", 400);
       if (openTerminals >= MAX_TERMINALS) return respond("Too many open terminals", 429);
-      if (!srv.upgrade(req, { data: { kind: "terminal", nodeId: nodeParam } })) return respond("Upgrade failed", 400);
+      const acks = url.searchParams.get("ack") === "1";
+      if (!srv.upgrade(req, { data: { kind: "terminal", nodeId: nodeParam, acks } })) return respond("Upgrade failed", 400);
       openTerminals++;
       return;
     }
@@ -429,18 +434,24 @@ const server = Bun.serve<WsData>({
 
       // Streaming decode: a multi-byte character may straddle two PTY chunks.
       const decoder = new TextDecoder();
+      const send = (data: string) => ws.send(JSON.stringify({ type: "output", data }));
+      const flow = ws.data.acks ? new TerminalFlow(send) : undefined;
+      ws.data.flow = flow;
       const proc = Bun.spawn(sshTerminalArgs(NODES[ws.data.nodeId].sshHost), {
         env: { ...process.env, TERM: "xterm-256color", COLORTERM: "truecolor" },
         terminal: {
           cols: 100,
           rows: 28,
           data(_term, chunk) {
-            ws.send(JSON.stringify({ type: "output", data: decoder.decode(chunk, { stream: true }) }));
+            const data = decoder.decode(chunk, { stream: true });
+            if (flow) flow.output(data);
+            else send(data);
           },
         },
       });
       ws.data.proc = proc;
       proc.exited.then((code) => {
+        flow?.finish();
         ws.send(JSON.stringify({ type: "exit", code }));
         ws.close();
       });
@@ -456,6 +467,8 @@ const server = Bun.serve<WsData>({
       const parsed = frame as { type?: string; data?: unknown; cols?: unknown; rows?: unknown };
       if (parsed.type === "input" && typeof parsed.data === "string") {
         ws.data.proc.terminal.write(parsed.data);
+      } else if (parsed.type === "ack") {
+        ws.data.flow?.acknowledge(parsed.data);
       } else if (parsed.type === "resize") {
         const cols = Math.max(20, Math.min(300, Math.floor(Number(parsed.cols) || 100)));
         const rows = Math.max(6, Math.min(120, Math.floor(Number(parsed.rows) || 28)));

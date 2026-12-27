@@ -47,6 +47,8 @@ interface Fleet {
   hold(index: number): () => void;
   state(): Promise<FleetStatePayload>;
   telemetry(sparse?: boolean): WebSocket;
+  /** A terminal on the first node. `acks` announces a client that acknowledges output. */
+  terminal(acks: boolean): WebSocket;
   /** Hosts that were handed a one-shot command containing `marker`. */
   received(marker: string): string[];
 }
@@ -86,6 +88,8 @@ interface FleetOptions {
   dist?: Record<string, string>;
   /** `stale` JSON the first node's samples carry from the start. */
   stale?: NodeTelemetry["stale"];
+  /** Replaces the fake shell in terminals. */
+  paneCommand?: string;
 }
 
 /** Starts the server on a free port with `size` fake nodes and waits until all of them report. */
@@ -93,7 +97,7 @@ async function startFleet(
   size: number,
   topology: "ring" | "mesh" | "switch",
   intervalMs = 200,
-  { dist, stale }: FleetOptions = {}
+  { dist, stale, paneCommand }: FleetOptions = {}
 ): Promise<Fleet> {
   const stateDir = mkdtempSync(path.join(tmpdir(), "sparkpit-fleet-"));
   if (dist) {
@@ -111,6 +115,20 @@ async function startFleet(
   const config = path.join(stateDir, "fleet.json");
   writeFileSync(config, JSON.stringify({ nodes: Object.fromEntries(ids.map((id, i) => [id, { sshHost: hosts[i] }])) }));
 
+  const demoBin = path.join(REPO, "demo/bin");
+  const paneBin = path.join(stateDir, "bin");
+  if (paneCommand) {
+    mkdirSync(paneBin);
+    writeFileSync(
+      path.join(paneBin, "ssh"),
+      `#!/bin/sh
+if [ "$1" = -tt ]; then exec ${paneCommand}; fi
+exec '${demoBin}/ssh' "$@"
+`,
+      { mode: 0o755 }
+    );
+  }
+
   // A developer's own SPARK<n>_HOST or SPARKPIT_* settings must not reach the server under test.
   const inherited = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => !/^(SPARK\d+_|SPARKPIT_|FAKE_)/.test(key))
@@ -120,7 +138,7 @@ async function startFleet(
     env: {
       ...inherited,
       // demo/bin shadows ssh and ping; its ssh wrapper needs `bun` on the path.
-      PATH: [path.join(REPO, "demo/bin"), path.dirname(process.execPath), process.env.PATH].join(path.delimiter),
+      PATH: [paneBin, demoBin, path.dirname(process.execPath), process.env.PATH].join(path.delimiter),
       SPARKPIT_CONFIG: config,
       SPARKPIT_PORT: String(port),
       SPARKPIT_TOKEN: TOKEN,
@@ -163,6 +181,8 @@ async function startFleet(
     state: async () => (await (await fleet.api("/api/state")).json()) as FleetStatePayload,
     telemetry: (sparse = false) =>
       new HeaderWebSocket(`ws://127.0.0.1:${port}/ws/telemetry${sparse ? "?sparse=1" : ""}`, { headers }),
+    terminal: (acks) =>
+      new HeaderWebSocket(`ws://127.0.0.1:${port}/ws/terminal?node=${ids[0]}${acks ? "&ack=1" : ""}`, { headers }),
     received(marker) {
       const log = path.join(stateDir, "commands.log");
       if (!existsSync(log)) return [];
@@ -1003,6 +1023,61 @@ test(
           (frame) => frame.type === "tick" && frame.payload.nodes[fleet.ids[victim]]?.connected === true
         )
       );
+    } finally {
+      socket.close();
+    }
+  },
+  TEST_TIMEOUT_MS
+);
+
+/** What `seq 1 <last>` prints through a terminal. */
+const seqOutput = (last: number) => Array.from({ length: last }, (_, i) => `${i + 1}\r\n`).join("");
+
+/** Collects a terminal's output without acknowledging it. */
+function readTerminal(socket: WebSocket) {
+  const terminal = {
+    text: "",
+    exitCode: undefined as number | undefined,
+  };
+  socket.onmessage = (event) => {
+    const frame = JSON.parse(String(event.data)) as { type: string; data: string; code: number };
+    if (frame.type === "exit") terminal.exitCode = frame.code;
+    else terminal.text += frame.data;
+  };
+  return terminal;
+}
+
+test(
+  "a terminal tab that stops responding gets little, holds up nothing, and is sent the end",
+  async () => {
+    const last = 3_000_000; // 25 MB: more than the server's socket queue holds
+    const fleet = await startFleet(1, "ring", 1500, { paneCommand: `seq 1 ${last}` });
+    const socket = fleet.terminal(true);
+    const terminal = readTerminal(socket);
+    try {
+      await until("the command to end without acknowledgements", async () => terminal.exitCode !== undefined);
+      expect(terminal.exitCode).toBe(0);
+      expect(terminal.text.length).toBeLessThan(2 * 1024 * 1024);
+      const end = terminal.text.slice(-1024 * 1024);
+      expect(seqOutput(last).endsWith(end)).toBe(true);
+    } finally {
+      socket.close();
+    }
+  },
+  TEST_TIMEOUT_MS
+);
+
+test(
+  "a terminal client that never acknowledges still gets all output",
+  async () => {
+    const last = 200_000; // 1.5 MB: far above the window, well within the socket queue
+    const fleet = await startFleet(1, "ring", 1500, { paneCommand: `seq 1 ${last}` });
+    const socket = fleet.terminal(false);
+    const terminal = readTerminal(socket);
+    try {
+      await until("the end of the output", async () => terminal.exitCode !== undefined);
+      expect(terminal.exitCode).toBe(0);
+      expect(terminal.text === seqOutput(last)).toBe(true);
     } finally {
       socket.close();
     }
