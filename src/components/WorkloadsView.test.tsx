@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
+import { renderToStaticMarkup } from "react-dom/server";
 import { applyTick } from "../../shared/fleet-state";
 import type { ContainerInfo, FleetStatePayload, FleetTick, NodeSnapshot, NodeUpdate } from "../../shared/types";
-import { sameWorkloads } from "./WorkloadsView";
+import { WINDOW_ABOVE } from "../utils/row-window";
+import { sameWorkloads, WorkloadsView } from "./WorkloadsView";
 
 const container = (i: number): ContainerInfo => ({
   id: `c${i}`, name: `app-${i}`, image: "nginx:latest", state: "running", status: "Up 2 hours", ports: "",
@@ -36,4 +38,18 @@ test("a change to anything the tab shows renders it again", () => {
   expect(sameWorkloads(before, { nodes: {} })).toBe(false);
   expect(sameWorkloads({ nodes: {} }, before)).toBe(false);
   expect(sameWorkloads(before, { nodes: { "spark-2": before.nodes["spark-1"] } })).toBe(false);
+});
+
+test("lists up to the limit render whole, as a plain table", () => {
+  const html = renderToStaticMarkup(<WorkloadsView nodes={fleet(WINDOW_ABOVE).nodes} />);
+  expect(html.match(/>app-\d+</g)).toHaveLength(WINDOW_ABOVE);
+  expect(html).not.toContain("aria-row");
+  expect(html).not.toContain("windowed");
+});
+
+test("longer lists report their full size and reserve its height", () => {
+  const html = renderToStaticMarkup(<WorkloadsView nodes={fleet(WINDOW_ABOVE + 1).nodes} />);
+  expect(html).toContain(`aria-rowcount="${WINDOW_ABOVE + 2}"`);
+  expect(html).toContain(`height:${(WINDOW_ABOVE + 1) * 40}px`);
+  expect(html).not.toContain(">app-");
 });

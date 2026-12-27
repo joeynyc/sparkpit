@@ -1063,6 +1063,30 @@ body {
   vertical-align: middle;
 }
 
+/* Long container lists: only the rows near the viewport exist, so widths cannot come from content. */
+.data-table.windowed {
+  table-layout: fixed;
+  min-width: 1290px;
+}
+
+/* ContainerTable holds the rows in place itself; the browser doing so too would move them twice. */
+.data-table.windowed tbody {
+  overflow-anchor: none;
+}
+
+.data-table.windowed td {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.windowed th:nth-child(1) { width: 8%; }
+.windowed th:nth-child(2) { width: 22%; }
+.windowed th:nth-child(4) { width: 112px; }
+.windowed th:nth-child(5) { width: 274px; }
+.windowed th:nth-child(6) { width: 14%; }
+.windowed th:nth-child(7) { width: 176px; }
+
 .data-table tr:hover td {
   background: rgba(255, 255, 255, 0.025);
 }

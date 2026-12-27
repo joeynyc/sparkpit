@@ -3,6 +3,7 @@ import { memo, useCallback, useEffect, useRef, useState } from "react";
 import type { ExecResult, NodeId, NodeSnapshot } from "../../shared/types";
 import { api, errorMessage, postJson } from "../api";
 import { formatBytes } from "../utils/format";
+import { WHOLE_BELOW } from "../utils/row-window";
 import { type ContainerAction, ContainerTable } from "./ContainerTable";
 
 interface WorkloadsViewProps {
@@ -98,18 +99,21 @@ export const WorkloadsView = memo(function WorkloadsView({ nodes }: WorkloadsVie
   const drawerRef = useRef<HTMLDivElement | null>(null);
   const openDrawerKey = logDrawer && `${logDrawer.nodeId}/${logDrawer.name}`;
 
-  // The drawer renders above the table; bring it into view when a row far down opens it.
-  useEffect(() => {
-    if (openDrawerKey) drawerRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-  }, [openDrawerKey]);
-
   const fleetNodes = Object.values(nodes);
   const visibleNodes = filterNode === null ? fleetNodes : fleetNodes.filter((node) => node.id === filterNode);
   const rows = visibleNodes.flatMap((node) =>
     node.containers
       .filter((c) => !onlyRunning || c.state === "running")
-      .map((container) => ({ node, container }))
+      .map((container) => ({ key: `${node.id}-${container.id}`, node, container }))
   );
+
+  // The drawer renders above the table; bring it into view when a row far down opens it. A list long
+  // enough to be windowed scrolls to hold its rows in place, which would cut a smooth scroll short.
+  const behavior = rows.length < WHOLE_BELOW ? "smooth" : "instant";
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only opening a drawer scrolls to it
+  useEffect(() => {
+    if (openDrawerKey) drawerRef.current?.scrollIntoView({ behavior, block: "start" });
+  }, [openDrawerKey]);
 
   const runAction = useCallback(async (nodeId: NodeId, label: string, name: string, action: ContainerAction) => {
     setBusy(true);
