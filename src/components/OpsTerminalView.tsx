@@ -6,7 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { ExecResult, NodeId, NodeSnapshot } from "../../shared/types";
 import { errorMessage, execOnNodes, RefusedError } from "../api";
 import { HeldOutput } from "../utils/held-output";
-import { arrive, firstPanes, togglePane } from "../utils/panes";
+import { arriveAtPanes, firstPanes, includeAllOpen, leavePanes, togglePane } from "../utils/panes";
 import { ExecResultGrid } from "./ExecResultGrid";
 
 type TerminalFrame = { type: "output"; data: string } | { type: "exit"; code: number };
@@ -197,15 +197,18 @@ export default function OpsTerminalView({ nodes, visible, requestedNodeId }: Ops
     setSockets((prev) => prev[id] === socket ? prev : { ...prev, [id]: socket });
   }, []);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: only an arrival counts, not a nav click while already here
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only arriving and leaving count, not a nav click while already here
   useEffect(() => {
-    if (!visible) return;
-    setPanes((prev) => arrive(prev, requestedNodeId));
-    setSyncInput("");
-    if (requestedNodeId === undefined) return;
-    // Text written for other nodes must not be one click away from running on this one.
-    setTargets([requestedNodeId]);
+    if (visible) {
+      setPanes((prev) => arriveAtPanes(prev, requestedNodeId));
+      if (requestedNodeId !== undefined) setTargets([requestedNodeId]);
+      return;
+    }
+    // Terminals and results are kept. What a click would send, and where to, starts over.
+    setPanes(leavePanes);
+    setTargets(nodeIds);
     setCommand(DEFAULT_COMMAND);
+    setSyncInput("");
   }, [visible]);
 
   const paneIds = nodeIds.filter((id) => panes.open.includes(id));
@@ -365,7 +368,7 @@ export default function OpsTerminalView({ nodes, visible, requestedNodeId }: Ops
             BROADCAST TO: {recipientIds.length
               ? recipientIds.map((id) => `${nodes[id].label} (${id})`).join(" · ")
               : "NO TERMINALS"}
-            {leftOut > 0 && ` · NOT TO ${leftOut} OTHER OPEN`}
+            {leftOut > 0 && ` · NOT TO ${leftOut} KEPT OPEN, WHICH MAY HOLD UNFINISHED INPUT`}
           </label>
           <form
             className="cmd-form"
@@ -380,11 +383,30 @@ export default function OpsTerminalView({ nodes, visible, requestedNodeId }: Ops
               value={syncInput}
               onChange={(e) => setSyncInput(e.target.value)}
               disabled={!allLive}
-              placeholder={allLive ? "Send a line to the listed terminals..." : "Open terminals; all listed panes must be live to send."}
+              placeholder={
+                allLive
+                  ? "Send a line to the listed terminals..."
+                  : leftOut > 0 && !recipientIds.length
+                    ? "Type in a terminal directly, or include all open ones."
+                    : "Open terminals; all listed panes must be live to send."
+              }
             />
             <button type="submit" className="btn btn-sm btn-primary" disabled={!allLive || !syncInput.trim()}>
               SYNC SEND TO {recipientIds.length}
             </button>
+            {leftOut > 0 && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                title="Terminals kept from before may hold unfinished input: your line would be added to it"
+                onClick={() => {
+                  setPanes(includeAllOpen);
+                  setSyncInput("");
+                }}
+              >
+                INCLUDE ALL {paneIds.length} OPEN
+              </button>
+            )}
           </form>
         </div>
       </div>
