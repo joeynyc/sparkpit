@@ -5,7 +5,7 @@ install step). Prints one JSON object per second on stdout, matching the
 NodeTelemetry type in shared/types.ts, and exits when stdout closes.
 
 Commands run on background threads (see Source), so one that is slow or hung
-delays a sample by GRACE_SEC at most.
+delays a sample by GRACE_SEC at most (the first by FIRST_GRACE_SEC).
 """
 
 import glob
@@ -21,6 +21,7 @@ import time
 
 INTERVAL_SEC = 1.0
 GRACE_SEC = 0.25  # longest a sample waits for the commands it started
+FIRST_GRACE_SEC = 1.0  # the same for the first sample, which has no earlier values to fall back on
 CMD_TIMEOUT_SEC = 2.5
 SLOW_EVERY = 4  # ticks between docker / ss / ps refreshes
 TOPOLOGY_EVERY = 15  # ticks between interface re-detection
@@ -57,11 +58,11 @@ stopping = threading.Event()
 
 
 def run_cmd(cmd):
-    """Output of a command, or "" if it is not installed. Raises if it times out."""
+    """Output of a command, or "" if it cannot be run. Raises if it times out."""
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    except FileNotFoundError:
-        return ""
+    except OSError:
+        return ""  # usually not installed
     # Leaving this block waits for the child, however long the kernel takes to end it.
     with proc:
         running.add(proc)
@@ -229,16 +230,19 @@ class SmiLoop:
         return out
 
     def _start(self):
-        self.proc = subprocess.Popen(
-            [*self.cmd, "-lms", str(SMI_LOOP_MS)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
-        )
+        self.printed_at = time.monotonic()
+        self.restart_at = self.printed_at + SMI_RESTART_SEC
+        try:
+            self.proc = subprocess.Popen(
+                [*self.cmd, "-lms", str(SMI_LOOP_MS)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+            )
+        except OSError:
+            return  # single runs carry on
         running.add(self.proc)
         if stopping.is_set():  # after the add, as in run_cmd
             self.proc.kill()
         os.set_blocking(self.proc.stdout.fileno(), False)
         self.partial = b""
-        self.printed_at = time.monotonic()
-        self.restart_at = self.printed_at + SMI_RESTART_SEC
 
     def _newest(self):
         """The last whole reading printed since the previous call, or ""."""
@@ -588,9 +592,10 @@ def main():
 
     while True:
         tick_start = time.monotonic()
+        deadline = tick_start + (GRACE_SEC if tick else FIRST_GRACE_SEC)
         started = [source for source in sources.values() if source.refresh(tick)]
         for source in started:
-            source.thread.join(max(0.0, tick_start + GRACE_SEC - time.monotonic()))
+            source.thread.join(max(0.0, deadline - time.monotonic()))
         values, stale = latest(sources)
 
         now = time.monotonic()

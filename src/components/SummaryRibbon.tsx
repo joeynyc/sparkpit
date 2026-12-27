@@ -45,6 +45,8 @@ export function SummaryRibbon({ online, links, coverage, runningContainers }: Su
   /** Says so when a total leaves out connected nodes. */
   const covering = (nodes: NodeSnapshot[]) =>
     nodes.length === online.length ? coverage : `${nodes.length}/${online.length} NODES REPORTING`;
+  /** The same note, for a line that already says something else. */
+  const partial = (nodes: NodeSnapshot[]) => (nodes.length === online.length ? "" : ` · ${covering(nodes)}`);
   const gpuProcesses = sum((n) => n.gpu.processes.length, gpuNodes);
   const activeLinks = links.filter((link) => link.state === "ACTIVE");
   // An end with no peer in the fleet can never be active, so it is reported apart from the ratio.
@@ -67,7 +69,7 @@ export function SummaryRibbon({ online, links, coverage, runningContainers }: Su
         label="UNIFIED MEMORY"
         tag={hasData ? formatBytes(sum((n) => n.memory.totalBytes), 0) : undefined}
         value={hasData ? formatBytes(sum((n) => n.memory.usedBytes), 1) : "No data"}
-        sub={gpuNodes.length ? `GPU ALLOC ${formatBytes(sum((n) => n.memory.gpuAllocatedBytes, gpuNodes), 1)}` : covering(gpuNodes)}
+        sub={gpuNodes.length ? `GPU ALLOC ${formatBytes(sum((n) => n.memory.gpuAllocatedBytes, gpuNodes), 1)}${partial(gpuNodes)}` : covering(gpuNodes)}
       />
       <Kpi
         accent="var(--amber)"
@@ -78,9 +80,10 @@ export function SummaryRibbon({ online, links, coverage, runningContainers }: Su
       <Kpi
         accent="var(--teal)"
         label="FABRIC FLOW"
-        tag={activeLinks.length ? formatGbe(activeMbps) : "NO LINKS"}
+        tag={activeLinks.length ? formatGbe(activeMbps) : networkNodes.length === online.length && "NO LINKS"}
         value={networkNodes.length ? formatBps(fabricFlowBps) : "No data"}
-        sub={networkNodes.length
+        // A link's peer may only be unread, so the link counts wait for every node.
+        sub={hasData && networkNodes.length === online.length
           ? `${activeLinks.length}/${links.length - unpairedEnds} LINKS ACTIVE${unpairedEnds ? ` · ${unpairedEnds} UNPAIRED` : ""}`
           : covering(networkNodes)}
       />
@@ -96,7 +99,7 @@ export function SummaryRibbon({ online, links, coverage, runningContainers }: Su
         ) : "No data"}
         sub={dockerNodes.length < online.length || !gpuNodes.length
           ? covering(dockerNodes)
-          : `${gpuProcesses} GPU ${gpuProcesses === 1 ? "PROCESS" : "PROCESSES"}`}
+          : `${gpuProcesses} GPU ${gpuProcesses === 1 ? "PROCESS" : "PROCESSES"}${partial(gpuNodes)}`}
       />
       <Kpi
         accent={diskColor(worstDiskPct, "var(--fg-secondary)")}

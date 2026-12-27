@@ -43,6 +43,8 @@ export function WorkloadsView({ nodes }: WorkloadsViewProps) {
       .map((container) => ({ node, container }))
   );
 
+  const unread = visibleNodes.filter((node) => node.connected && !hasReading(node, "containers"));
+
   const runAction = async (nodeId: NodeId, name: string, action: ContainerAction) => {
     setBusy(true);
     try {
@@ -223,11 +225,11 @@ export function WorkloadsView({ nodes }: WorkloadsViewProps) {
                   </tr>
                 );
               })}
-              {rows.length === 0 && (
+              {(rows.length === 0 || unread.length > 0) && (
                 <tr>
                   <td colSpan={7} className="empty">
-                    {visibleNodes.some((node) => node.connected && !hasReading(node, "containers"))
-                      ? "Containers not read yet."
+                    {unread.length > 0
+                      ? `Containers not read yet: ${unread.map((node) => node.label).join(", ")}`
                       : "No containers match the current filter."}
                   </td>
                 </tr>
@@ -269,6 +271,11 @@ export function WorkloadsView({ nodes }: WorkloadsViewProps) {
                         <td className="secondary ellipsis" style={{ maxWidth: 250 }}>{p.args}</td>
                       </tr>
                     ))}
+                    {!hasReading(n, "topProcesses") && (
+                      <tr>
+                        <td colSpan={5} className="empty">Processes not read yet.</td>
+                      </tr>
+                    )}
                   </tbody>
                 </table>
               </div>
