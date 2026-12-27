@@ -672,6 +672,51 @@ test(
 );
 
 test(
+  "a node whose telemetry cannot be read says why, and recovers",
+  async () => {
+    const fleet = await startFleet(2, "ring");
+    const [id, other] = fleet.ids;
+    const flag = (name: string) => path.join(fleet.stateDir, `${name}-${fleet.hosts[0]}`);
+    const errorMatching = (pattern: RegExp) => async () => {
+      const { nodes } = await fleet.state();
+      expect(nodes[other].connected).toBe(true);
+      return !nodes[id].connected && pattern.test(nodes[id].error ?? "");
+    };
+    const recovered = async () => {
+      const { nodes, history } = await fleet.state();
+      return nodes[id].connected && (history[id].at(-1)?.ts ?? 0) > Date.now() - 1000;
+    };
+
+    // Something else prints to the same stdout. The next connection copes, as its lines are not compressed.
+    writeFileSync(flag("noise"), "");
+    await until("the broken stream to be reported", errorMatching(/^SSH stream ended \(unreadable data: .+\)\. Reconnecting\.\.\.$/));
+    await until("the node to reconnect despite the noise", recovered);
+
+    // Damage that zlib does not notice counts as unreadable too: later lines would build on it.
+    rmSync(flag("noise"));
+    writeFileSync(flag("damage"), "");
+    writeFileSync(flag("drop"), "");
+    await until("the node to go offline", errorMatching(/closed|timed out/));
+    rmSync(flag("drop"));
+    await until("the damaged line to be reported", errorMatching(/\(unreadable data: a damaged line\)/));
+    await until("the node to reconnect despite the damage", recovered);
+    rmSync(flag("damage"));
+
+    writeFileSync(flag("nopython"), "");
+    writeFileSync(flag("drop"), "");
+    await until("the node to go offline again", errorMatching(/closed|timed out/));
+    rmSync(flag("drop"));
+    await until(
+      "the missing python3 to be reported",
+      errorMatching(/^SSH stream ended \(bash: line 1: python3: command not found\)\. Reconnecting\.\.\.$/)
+    );
+    rmSync(flag("nopython"));
+    await until("the node to reconnect with python3", recovered);
+  },
+  TEST_TIMEOUT_MS
+);
+
+test(
   "four nodes in a mesh: every node reports three fabric interfaces",
   async () => {
     const fleet = await startFleet(4, "mesh");

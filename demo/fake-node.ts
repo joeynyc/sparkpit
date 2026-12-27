@@ -11,9 +11,13 @@
  *                     `stale-<host>` holds the `stale` JSON its samples carry,
  *                     `lines-<host>` holds lines it sends instead of samples,
  *                     and every one-shot command is recorded in `commands.log`
+ *                     Also: `noise-<host>` makes something else print between its samples,
+ *                     `damage-<host>` sends an unfinished line before each sample,
+ *                     and `nopython-<host>` leaves it without python3
  */
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { constants, createDeflate } from "node:zlib";
 import type {
   ContainerInfo,
   ListeningPort,
@@ -344,13 +348,28 @@ function telemetrySource(): () => NodeTelemetry {
   };
 }
 
+const flagged = (flag: string) => !!stateDir && existsSync(join(stateDir, `${flag}-${host}`));
+
 async function streamTelemetry(): Promise<void> {
   await Bun.stdin.text(); // the agent source a real node would run
+  if (flagged("nopython")) {
+    console.error("bash: line 1: python3: command not found");
+    process.exitCode = 127;
+    return;
+  }
   // The control plane closed the stream; the real agent exits the same way.
   process.stdout.on("error", () => process.exit(0));
   const sample = telemetrySource();
+  const deflate = command.endsWith(" deflate") ? createDeflate() : null;
+  if (deflate) {
+    process.stdout.write("\n\0deflate\n");
+    deflate.pipe(process.stdout);
+  }
   while (!offline()) {
-    process.stdout.write(stateFile("lines") || `${JSON.stringify(sample())}\n`);
+    if (flagged("noise")) process.stdout.write("noise\n");
+    if (flagged("damage")) (deflate ?? process.stdout).write('{"hostname":\n');
+    (deflate ?? process.stdout).write(stateFile("lines") || `${JSON.stringify(sample())}\n`);
+    deflate?.flush(constants.Z_SYNC_FLUSH);
     await Bun.sleep(intervalMs);
   }
   console.error(`Connection to ${host} closed by remote host.`);
@@ -546,7 +565,7 @@ if (!TOPOLOGIES.includes(topology)) {
 } else if (offline()) {
   console.error(`ssh: connect to host ${host} port 22: Connection timed out`);
   process.exitCode = 1;
-} else if (command === "python3 -u -") {
+} else if (command === "python3 -u -" || command === "python3 -u - deflate") {
   await streamTelemetry();
 } else if (!command) {
   await shell();

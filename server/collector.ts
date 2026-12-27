@@ -17,6 +17,7 @@ import type {
   NodeUpdate,
   SlowNodeField,
 } from "../shared/types";
+import { agentLines, MARKER_LINE } from "./agent-stream";
 import { NODES, NODE_IDS } from "./config";
 import { planProbe, probeCommand, ProbeError, probeResult } from "./fabric-probe";
 import { sampleLocalHost } from "./local-host";
@@ -24,6 +25,8 @@ import { redactSecrets } from "./redact";
 import { readCapped, runSsh, sshCommandArgs } from "./ssh";
 
 const AGENT_SOURCE = new URL("./agent.py", import.meta.url);
+const PLAIN_AGENT_COMMAND = "python3 -u -";
+const AGENT_COMMAND = `${PLAIN_AGENT_COMMAND} deflate`;
 const TICK_MS = 250;
 const LOCAL_HOST_SAMPLE_INTERVAL_MS = 1000;
 const RECONNECT_DELAY_MS = 2500;
@@ -230,23 +233,32 @@ export class FleetCollector {
 
   /** Runs the agent on a node for as long as the collector lives, reconnecting on failure. */
   private async streamNode(id: NodeId): Promise<void> {
+    let agentCommand = AGENT_COMMAND;
     while (!this.stopped) {
       // The script arrives on stdin, so it never appears in the node's process list.
-      const proc = Bun.spawn(sshCommandArgs(NODES[id].sshHost, "python3 -u -"), {
+      const proc = Bun.spawn(sshCommandArgs(NODES[id].sshHost, agentCommand), {
         stdin: new Blob([this.agentSource]),
         stdout: "pipe",
         stderr: "pipe",
       });
       this.streams.set(id, proc);
 
-      const [, stderr, exitCode] = await Promise.all([
-        this.consumeTelemetry(id, proc.stdout),
+      const [unreadable, stderr, exitCode] = await Promise.all([
+        this.consumeTelemetry(id, proc.stdout).catch((err: Error) => {
+          // SIGKILL, as in runSsh. The shared connection and its other commands stay up.
+          proc.kill("SIGKILL");
+          return `unreadable data: ${err.message}`;
+        }),
         readCapped(proc.stderr, MAX_STREAM_STDERR_BYTES),
         proc.exited,
       ]);
       if (this.stopped) return;
 
-      const reason = stderr.text.trim().split("\n").pop() || `exit code ${exitCode}`;
+      // Something else on the node may be writing to the same stdout. That breaks a compressed
+      // stream but not plain lines, so the next connection uses those.
+      agentCommand = unreadable ? PLAIN_AGENT_COMMAND : AGENT_COMMAND;
+
+      const reason = unreadable || stderr.text.trim().split("\n").pop() || `exit code ${exitCode}`;
       const error = `SSH stream ended (${reason}). Reconnecting...`;
       if (this.nodes[id].connected || this.nodes[id].error !== error) {
         this.nodes[id].connected = false;
@@ -258,21 +270,21 @@ export class FleetCollector {
   }
 
   private async consumeTelemetry(id: NodeId, stdout: ReadableStream<Uint8Array>): Promise<void> {
-    const decoder = new TextDecoder();
-    let buffer = "";
-    for await (const chunk of stdout) {
-      buffer += decoder.decode(chunk, { stream: true });
-      let newline = buffer.indexOf("\n");
-      while (newline !== -1) {
-        const line = buffer.slice(0, newline);
-        buffer = buffer.slice(newline + 1);
-        newline = buffer.indexOf("\n");
+    let compressed = false;
+    for await (const lines of agentLines(stdout)) {
+      for (const line of lines) {
+        if (line === MARKER_LINE) {
+          compressed = true;
+          continue;
+        }
         // Login banners and shell noise can precede the agent's JSON lines.
-        if (!line.startsWith("{")) continue;
+        if (!compressed && !line.startsWith("{")) continue;
         let telemetry: NodeTelemetry | Pick<NodeTelemetry, "containers">;
         try {
           telemetry = JSON.parse(line) as NodeTelemetry | Pick<NodeTelemetry, "containers">;
         } catch {
+          // Lines that follow are matched against this one, so they would be wrong too.
+          if (compressed) throw new Error("a damaged line");
           continue; // a line cut short by a dropped connection
         }
         if ("cpu" in telemetry) this.ingest(id, telemetry);
