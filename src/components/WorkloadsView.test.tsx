@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { applyTick } from "../../shared/fleet-state";
 import type { ContainerInfo, FleetStatePayload, FleetTick, NodeSnapshot, NodeUpdate } from "../../shared/types";
-import { WINDOW_ABOVE } from "../utils/row-window";
 import { sameWorkloads, WorkloadsView } from "./WorkloadsView";
 
 const container = (i: number): ContainerInfo => ({
@@ -40,16 +39,16 @@ test("a change to anything the tab shows renders it again", () => {
   expect(sameWorkloads(before, { nodes: { "spark-2": before.nodes["spark-1"] } })).toBe(false);
 });
 
-test("lists up to the limit render whole, as a plain table", () => {
-  const html = renderToStaticMarkup(<WorkloadsView nodes={fleet(WINDOW_ABOVE).nodes} />);
-  expect(html.match(/>app-\d+</g)).toHaveLength(WINDOW_ABOVE);
-  expect(html).not.toContain("aria-row");
-  expect(html).not.toContain("windowed");
+test("every row of a Spark is in the page, in either layout", () => {
+  for (const [count, long] of [[300, false], [301, true]] as const) {
+    const html = renderToStaticMarkup(<WorkloadsView nodes={fleet(count).nodes} />);
+    expect(html.match(/>app-\d+</g)).toHaveLength(count);
+    expect(html.includes("data-table long")).toBe(long);
+  }
 });
 
-test("longer lists report their full size and reserve its height", () => {
-  const html = renderToStaticMarkup(<WorkloadsView nodes={fleet(WINDOW_ABOVE + 1).nodes} />);
-  expect(html).toContain(`aria-rowcount="${WINDOW_ABOVE + 2}"`);
-  expect(html).toContain(`height:${(WINDOW_ABOVE + 1) * 40}px`);
-  expect(html).not.toContain(">app-");
+test("a small fleet shows all its Sparks at once", () => {
+  const node = fleet(3).nodes["spark-1"];
+  const html = renderToStaticMarkup(<WorkloadsView nodes={{ "spark-1": node, "spark-2": { ...node, id: "spark-2" } }} />);
+  expect(html.match(/>app-\d+</g)).toHaveLength(6);
 });

@@ -1,19 +1,8 @@
 import { FileText, Play, RotateCw, Square } from "lucide-react";
-import { Component, createRef, memo, type ReactElement } from "react";
-import { flushSync } from "react-dom";
+import { type CSSProperties, memo, useEffect, useState } from "react";
 import type { ContainerInfo, NodeId, NodeSnapshot } from "../../shared/types";
-import {
-  isWindowed, ROW_HEIGHT, type RowRange, rowDrift, rowsToDraw, rowWindow, type SeenRow,
-} from "../utils/row-window";
 
 export type ContainerAction = "start" | "stop" | "restart";
-
-export interface ContainerEntry {
-  /** Unique in the whole fleet. */
-  key: string;
-  node: NodeSnapshot;
-  container: ContainerInfo;
-}
 
 interface RowActions {
   busy: boolean;
@@ -26,33 +15,24 @@ interface ContainerRowProps extends ContainerInfo, RowActions {
   nodeId: NodeId;
   label: string;
   accent: string;
-  rowKey: string;
-  /** Position in the full list; set only when the table is windowed. */
-  index?: number;
 }
 
 /** Takes plain values, so a resent list renders only the rows whose content changed. */
 const ContainerRow = memo(function ContainerRow({
-  nodeId, label, accent, name, image, state, status, ports, rowKey, index, busy, onLogs, onAction,
+  nodeId, label, accent, name, image, state, status, ports, busy, onLogs, onAction,
 }: ContainerRowProps) {
   const running = state === "running";
-  // Windowed columns have fixed widths and may cut these short.
-  const tip = (text: string) => (index === undefined ? undefined : text);
   return (
-    <tr
-      data-key={rowKey}
-      aria-rowindex={index === undefined ? undefined : index + 2}
-      style={index === undefined ? undefined : { height: ROW_HEIGHT }}
-    >
-      <td title={tip(label)}>
+    <tr>
+      <td>
         <span className="strong" style={{ color: accent }}>{label}</span>
       </td>
-      <td className="strong" title={tip(name)}>{name}</td>
+      <td className="strong">{name}</td>
       <td className="secondary ellipsis" style={{ maxWidth: 260 }}>{image}</td>
       <td>
         <span className={`state-pill ${running ? "running" : "exited"}`}>{state}</span>
       </td>
-      <td className="secondary" title={tip(status)}>{status}</td>
+      <td className="secondary">{status}</td>
       <td className="ellipsis" style={{ color: "var(--teal)", maxWidth: 220 }}>{ports || "--"}</td>
       <td className="controls">
         <div>
@@ -96,173 +76,62 @@ const ContainerRow = memo(function ContainerRow({
   );
 });
 
-type ContainerTableProps = RowActions & { rows: ContainerEntry[] };
+type SparkRowsProps = RowActions & Pick<NodeSnapshot, "label" | "accent" | "containers"> & {
+  nodeId: NodeId;
+};
 
-interface ContainerTableState {
-  windowed: boolean;
-  /** The rows drawn when windowed. */
-  range: RowRange;
+/** One Spark's containers; renders only when that Spark's list changes. */
+const SparkRows = memo(function SparkRows({ containers, ...row }: SparkRowsProps) {
+  return (
+    <tbody style={{ "--rows": containers.length } as CSSProperties}>
+      {containers.map((container) => <ContainerRow key={container.id} {...row} {...container} />)}
+    </tbody>
+  );
+});
+
+interface ContainerTableProps extends RowActions {
+  nodes: NodeSnapshot[];
+  /** Lets the browser skip Sparks that are off screen; see `.data-table.long`. */
+  long: boolean;
 }
 
-interface Seen {
-  rows: SeenRow[];
-  /** Of the whole table body. */
-  height: number;
-}
+export function ContainerTable({ nodes, long, ...actions }: ContainerTableProps) {
+  // Building thousands of rows takes a while, so a long list adds one Spark at a time.
+  const [ready, setReady] = useState(1);
+  const drawn = long ? Math.min(ready, nodes.length) : nodes.length;
+  useEffect(() => {
+    if (ready === nodes.length) return;
+    const timer = setTimeout(() => setReady(Math.min(ready + 1, nodes.length)));
+    return () => clearTimeout(timer);
+  }, [ready, nodes.length]);
 
-const keyOf = (target: EventTarget) => (target as Element).closest("tr")?.dataset.key;
-
-/**
- * Draws a long list as a window of rows with empty space around it. A class, because holding the
- * rows still needs their place just before React changes the page (getSnapshotBeforeUpdate).
- */
-export class ContainerTable extends Component<ContainerTableProps, ContainerTableState> {
-  state: ContainerTableState = { windowed: false, range: { start: 0, end: 0 } };
-  private readonly body = createRef<HTMLTableSectionElement>();
-  private observer?: ResizeObserver;
-  /** Kept in the document wherever the window goes, so that focus and a half-made click survive. */
-  private focused?: string;
-  private pointed?: string;
-
-  static getDerivedStateFromProps({ rows }: ContainerTableProps, { windowed }: ContainerTableState) {
-    return { windowed: isWindowed(rows.length, windowed) };
-  }
-
-  componentDidMount() {
-    // Anything that moves the table without scrolling (log drawer, alerts) resizes the page.
-    this.observer = new ResizeObserver(this.follow);
-    this.observer.observe(document.body);
-    // The page scrolls, not the table.
-    window.addEventListener("scroll", this.follow, { passive: true });
-    window.addEventListener("resize", this.follow);
-    this.placeWindow();
-  }
-
-  componentWillUnmount() {
-    this.observer?.disconnect();
-    window.removeEventListener("scroll", this.follow);
-    window.removeEventListener("resize", this.follow);
-  }
-
-  /** The rows on screen, once the table's top has scrolled out of view. */
-  getSnapshotBeforeUpdate(prev: ContainerTableProps, prevState: ContainerTableState): Seen | null {
-    const body = this.body.current;
-    // The browser's own scroll anchoring looks after a list that is drawn whole.
-    if (!body || prev.rows === this.props.rows || !(prevState.windowed || this.state.windowed)) return null;
-    const { top: bodyTop, height } = body.getBoundingClientRect();
-    if (bodyTop >= 0) return null;
-    const rows: SeenRow[] = [];
-    for (const row of body.rows) {
-      const { top, bottom } = row.getBoundingClientRect();
-      if (row.dataset.key && bottom > 0 && top < window.innerHeight) rows.push({ key: row.dataset.key, top });
-    }
-    return { rows, height };
-  }
-
-  componentDidUpdate(_prev: ContainerTableProps, _prevState: ContainerTableState, seen: Seen | null) {
-    const body = this.body.current;
-    if (seen && body) {
-      const { rows } = this.props;
-      const { top: bodyTop, height } = body.getBoundingClientRect();
-      // Rows added or removed above can move the list by as much as its height changed.
-      const limit = Math.abs(height - seen.height) + window.innerHeight;
-      const drift = rowDrift(seen.rows, this.pointed, limit, (key) => {
-        const index = rows.findIndex((row) => row.key === key);
-        if (index === -1) return undefined;
-        return this.state.windowed ? bodyTop + index * ROW_HEIGHT : body.rows[index].getBoundingClientRect().top;
-      });
-      if (drift !== 0) window.scrollBy(0, drift);
-    }
-    this.placeWindow();
-  }
-
-  /** Scroll events and resize observations come before the frame paints; so must the new rows. */
-  private readonly follow = () => flushSync(() => this.placeWindow());
-
-  private placeWindow() {
-    if (!this.state.windowed || !this.body.current) return;
-    const { top } = this.body.current.getBoundingClientRect();
-    const range = rowWindow(this.props.rows.length, top, window.innerHeight);
-    const { start, end } = this.state.range;
-    if (range.start !== start || range.end !== end) this.setState({ range });
-  }
-
-  private renderRows(): ReactElement[] {
-    const { rows, ...actions } = this.props;
-    const { windowed, range } = this.state;
-    const renderRow = ({ key, node, container }: ContainerEntry, index?: number) => (
-      <ContainerRow
-        key={key}
-        rowKey={key}
-        nodeId={node.id}
-        label={node.label}
-        accent={node.accent}
-        {...container}
-        index={index}
-        {...actions}
-      />
-    );
-    if (!windowed) return rows.map((row) => renderRow(row));
-
-    const drawn: ReactElement[] = [];
-    let next = 0;
-    const skipTo = (index: number) => {
-      if (index > next) {
-        drawn.push(
-          // biome-ignore lint/a11y/noAriaHiddenOnFocusable: the row holds one empty cell, nothing focusable
-          <tr key={`gap-${next}`} aria-hidden="true">
-            <td colSpan={7} style={{ height: (index - next) * ROW_HEIGHT, padding: 0, border: 0 }} />
+  return (
+    <div className="table-scroll">
+      <table className={long ? "data-table long" : "data-table"}>
+        <thead>
+          <tr>
+            <th>NODE</th>
+            <th>CONTAINER</th>
+            <th>IMAGE</th>
+            <th>STATE</th>
+            <th>STATUS</th>
+            <th>PORTS</th>
+            <th className="controls">CONTROL</th>
           </tr>
-        );
-      }
-      next = index + 1;
-    };
-    const kept = [this.focused, this.pointed].map((key) => rows.findIndex((row) => row.key === key));
-    for (const index of rowsToDraw(rows.length, range, kept)) {
-      skipTo(index);
-      drawn.push(renderRow(rows[index], index));
-    }
-    skipTo(rows.length);
-    return drawn;
-  }
-
-  render() {
-    const { rows } = this.props;
-    const { windowed } = this.state;
-    return (
-      <div className="table-scroll">
-        <table
-          className={windowed ? "data-table windowed" : "data-table"}
-          aria-rowcount={windowed ? rows.length + 1 : undefined}
-        >
-          <thead>
-            <tr aria-rowindex={windowed ? 1 : undefined}>
-              <th>NODE</th>
-              <th>CONTAINER</th>
-              <th>IMAGE</th>
-              <th>STATE</th>
-              <th>STATUS</th>
-              <th>PORTS</th>
-              <th className="controls">CONTROL</th>
+        </thead>
+        {nodes.slice(0, drawn).map(({ id, label, accent, containers }) => (
+          <SparkRows key={id} nodeId={id} label={label} accent={accent} containers={containers} {...actions} />
+        ))}
+        {nodes.every((node) => node.containers.length === 0) && (
+          <tbody>
+            <tr>
+              <td colSpan={7} className="empty">
+                No containers match the current filter.
+              </td>
             </tr>
-          </thead>
-          <tbody
-            ref={this.body}
-            onFocus={(e) => { this.focused = keyOf(e.target); }}
-            onMouseOver={(e) => { this.pointed = keyOf(e.target); }}
-            onMouseLeave={() => { this.pointed = undefined; }}
-          >
-            {this.renderRows()}
-            {rows.length === 0 && (
-              <tr>
-                <td colSpan={7} className="empty">
-                  No containers match the current filter.
-                </td>
-              </tr>
-            )}
           </tbody>
-        </table>
-      </div>
-    );
-  }
+        )}
+      </table>
+    </div>
+  );
 }

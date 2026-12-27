@@ -1063,30 +1063,6 @@ body {
   vertical-align: middle;
 }
 
-/* Long container lists: only the rows near the viewport exist, so widths cannot come from content. */
-.data-table.windowed {
-  table-layout: fixed;
-  min-width: 1290px;
-}
-
-/* ContainerTable holds the rows in place itself; the browser doing so too would move them twice. */
-.data-table.windowed tbody {
-  overflow-anchor: none;
-}
-
-.data-table.windowed td {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.windowed th:nth-child(1) { width: 8%; }
-.windowed th:nth-child(2) { width: 22%; }
-.windowed th:nth-child(4) { width: 112px; }
-.windowed th:nth-child(5) { width: 274px; }
-.windowed th:nth-child(6) { width: 14%; }
-.windowed th:nth-child(7) { width: 176px; }
-
 .data-table tr:hover td {
   background: rgba(255, 255, 255, 0.025);
 }
@@ -1105,6 +1081,46 @@ body {
   text-align: center;
   padding: 24px;
   color: var(--fg-muted);
+}
+
+/*
+ * Fleets with many containers: every row stays in the page, but the browser skips style, layout and
+ * paint for Sparks that are off screen. That needs blocks instead of table boxes, so columns are fixed.
+ */
+.data-table.long,
+.long thead,
+.long tbody {
+  display: block;
+}
+
+.data-table.long {
+  min-width: 1000px;
+}
+
+.long tbody {
+  content-visibility: auto;
+  contain-intrinsic-size: auto calc(var(--rows) * 39px);
+}
+
+.long tr {
+  display: grid;
+  grid-template-columns: 8% minmax(0, 1.3fr) minmax(0, 1fr) 112px minmax(0, 1.1fr) minmax(0, 1fr) 176px;
+  align-items: center;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.045);
+}
+
+.long :is(th, td) {
+  border-bottom: 0;
+  overflow-wrap: anywhere;
+}
+
+.long .empty {
+  grid-column: 1 / -1;
+}
+
+/* Beside skipped content, Chromium runs the whole page for every frame of an animation. */
+:root:has(.data-table.long) .pulse-dot {
+  animation: none;
 }
 
 .btn-row {

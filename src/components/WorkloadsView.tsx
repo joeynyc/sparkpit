@@ -3,7 +3,6 @@ import { memo, useCallback, useEffect, useRef, useState } from "react";
 import type { ExecResult, NodeId, NodeSnapshot } from "../../shared/types";
 import { api, errorMessage, postJson } from "../api";
 import { formatBytes } from "../utils/format";
-import { WHOLE_BELOW } from "../utils/row-window";
 import { type ContainerAction, ContainerTable } from "./ContainerTable";
 
 interface WorkloadsViewProps {
@@ -19,6 +18,10 @@ interface LogDrawer {
 
 const VISIBLE_PROCESSES = 7;
 const VISIBLE_PORTS = 14;
+/** Fleets with more containers than this get the table layout that lets the browser skip off-screen rows. */
+const LONG_LIST = 300;
+
+const countContainers = (nodes: NodeSnapshot[]) => nodes.reduce((total, node) => total + node.containers.length, 0);
 
 type NodeActivityProps = Pick<NodeSnapshot, "label" | "accent" | "topProcesses" | "ports">;
 
@@ -97,23 +100,20 @@ export const WorkloadsView = memo(function WorkloadsView({ nodes }: WorkloadsVie
   const [actionError, setActionError] = useState<string | null>(null);
   const [logDrawer, setLogDrawer] = useState<LogDrawer | null>(null);
   const drawerRef = useRef<HTMLDivElement | null>(null);
+  // Settled when the tab opens, for the whole fleet: columns must not shift under the pointer later.
+  const [long] = useState(() => countContainers(Object.values(nodes)) > LONG_LIST);
   const openDrawerKey = logDrawer && `${logDrawer.nodeId}/${logDrawer.name}`;
+
+  // The drawer renders above the table; bring it into view when a row far down opens it.
+  useEffect(() => {
+    if (openDrawerKey) drawerRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, [openDrawerKey]);
 
   const fleetNodes = Object.values(nodes);
   const visibleNodes = filterNode === null ? fleetNodes : fleetNodes.filter((node) => node.id === filterNode);
-  const rows = visibleNodes.flatMap((node) =>
-    node.containers
-      .filter((c) => !onlyRunning || c.state === "running")
-      .map((container) => ({ key: `${node.id}-${container.id}`, node, container }))
-  );
-
-  // The drawer renders above the table; bring it into view when a row far down opens it. A list long
-  // enough to be windowed scrolls to hold its rows in place, which would cut a smooth scroll short.
-  const behavior = rows.length < WHOLE_BELOW ? "smooth" : "instant";
-  // biome-ignore lint/correctness/useExhaustiveDependencies: only opening a drawer scrolls to it
-  useEffect(() => {
-    if (openDrawerKey) drawerRef.current?.scrollIntoView({ behavior, block: "start" });
-  }, [openDrawerKey]);
+  const listedNodes = onlyRunning
+    ? visibleNodes.map((node) => ({ ...node, containers: node.containers.filter((c) => c.state === "running") }))
+    : visibleNodes;
 
   const runAction = useCallback(async (nodeId: NodeId, label: string, name: string, action: ContainerAction) => {
     setBusy(true);
@@ -201,7 +201,7 @@ export const WorkloadsView = memo(function WorkloadsView({ nodes }: WorkloadsVie
           <div className="panel-title">
             <Box size={14} color="var(--spark0)" />
             DOCKER CONTAINERS
-            <span className="nav-badge mono">{rows.length}</span>
+            <span className="nav-badge mono">{countContainers(listedNodes)}</span>
           </div>
           <div className="btn-row">
             {filters.map((f) => (
@@ -226,7 +226,13 @@ export const WorkloadsView = memo(function WorkloadsView({ nodes }: WorkloadsVie
           </div>
         </div>
 
-        <ContainerTable rows={rows} busy={busy} onLogs={openLogs} onAction={runAction} />
+        <ContainerTable
+          nodes={listedNodes}
+          long={long}
+          busy={busy}
+          onLogs={openLogs}
+          onAction={runAction}
+        />
       </div>
 
       <div className="fleet-grid">
