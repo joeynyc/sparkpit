@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { applyTick } from "../../shared/fleet-state";
 import type { ContainerInfo, FleetStatePayload, FleetTick, NodeSnapshot, NodeUpdate } from "../../shared/types";
-import { sameWorkloads, WorkloadsView } from "./WorkloadsView";
+import { needsLongLayout, sameWorkloads, WorkloadsView } from "./WorkloadsView";
 
 const container = (i: number): ContainerInfo => ({
   id: `c${i}`, name: `app-${i}`, image: "nginx:latest", state: "running", status: "Up 2 hours", ports: "",
@@ -51,4 +51,17 @@ test("a small fleet shows all its Sparks at once", () => {
   const node = fleet(3).nodes["spark-1"];
   const html = renderToStaticMarkup(<WorkloadsView nodes={{ "spark-1": node, "spark-2": { ...node, id: "spark-2" } }} />);
   expect(html.match(/>app-\d+</g)).toHaveLength(6);
+});
+
+test("the layout waits for Sparks that have not reported, and only for those", () => {
+  const spark = (count: number, reported = true) => ({
+    ...fleet(count).nodes["spark-1"],
+    topProcesses: reported ? [{ pid: 1, cpuPct: 0, rssBytes: 0, comm: "init", args: "init" }] : [],
+  });
+  expect(needsLongLayout([spark(0, false), spark(0, false)])).toBeUndefined();
+  expect(needsLongLayout([spark(200), spark(0, false)])).toBeUndefined();
+  expect(needsLongLayout([spark(200), spark(101)])).toBe(true);
+  expect(needsLongLayout([spark(301), spark(0, false)])).toBe(true);
+  expect(needsLongLayout([spark(200), spark(100)])).toBe(false);
+  expect(needsLongLayout([spark(0), spark(0)])).toBe(false);
 });

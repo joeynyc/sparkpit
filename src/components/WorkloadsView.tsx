@@ -3,7 +3,7 @@ import { memo, useCallback, useEffect, useRef, useState } from "react";
 import type { ExecResult, NodeId, NodeSnapshot } from "../../shared/types";
 import { api, errorMessage, postJson } from "../api";
 import { formatBytes } from "../utils/format";
-import { type ContainerAction, ContainerTable } from "./ContainerTable";
+import { type ContainerAction, ContainerTable, listedContainers } from "./ContainerTable";
 
 interface WorkloadsViewProps {
   nodes: Record<NodeId, NodeSnapshot>;
@@ -21,7 +21,15 @@ const VISIBLE_PORTS = 14;
 /** Fleets with more containers than this get the table layout that lets the browser skip off-screen rows. */
 const LONG_LIST = 300;
 
-const countContainers = (nodes: NodeSnapshot[]) => nodes.reduce((total, node) => total + node.containers.length, 0);
+const countContainers = (nodes: NodeSnapshot[], onlyRunning = false) =>
+  nodes.reduce((total, node) => total + listedContainers(node.containers, onlyRunning).length, 0);
+
+/** Whether the fleet needs the long layout; undefined while Sparks that have not reported yet could still decide it. */
+export function needsLongLayout(nodes: NodeSnapshot[]): boolean | undefined {
+  if (countContainers(nodes) > LONG_LIST) return true;
+  // Every Spark that has reported lists some processes.
+  return nodes.some((node) => node.topProcesses.length === 0) ? undefined : false;
+}
 
 type NodeActivityProps = Pick<NodeSnapshot, "label" | "accent" | "topProcesses" | "ports">;
 
@@ -100,8 +108,8 @@ export const WorkloadsView = memo(function WorkloadsView({ nodes }: WorkloadsVie
   const [actionError, setActionError] = useState<string | null>(null);
   const [logDrawer, setLogDrawer] = useState<LogDrawer | null>(null);
   const drawerRef = useRef<HTMLDivElement | null>(null);
-  // Settled when the tab opens, for the whole fleet: columns must not shift under the pointer later.
-  const [long] = useState(() => countContainers(Object.values(nodes)) > LONG_LIST);
+  // Settled once, for the whole fleet: columns must not shift under the pointer later.
+  const [long, setLong] = useState<boolean>();
   const openDrawerKey = logDrawer && `${logDrawer.nodeId}/${logDrawer.name}`;
 
   // The drawer renders above the table; bring it into view when a row far down opens it.
@@ -111,9 +119,11 @@ export const WorkloadsView = memo(function WorkloadsView({ nodes }: WorkloadsVie
 
   const fleetNodes = Object.values(nodes);
   const visibleNodes = filterNode === null ? fleetNodes : fleetNodes.filter((node) => node.id === filterNode);
-  const listedNodes = onlyRunning
-    ? visibleNodes.map((node) => ({ ...node, containers: node.containers.filter((c) => c.state === "running") }))
-    : visibleNodes;
+  const rowCount = countContainers(visibleNodes, onlyRunning);
+  if (long === undefined) {
+    const settled = needsLongLayout(fleetNodes);
+    if (settled !== undefined) setLong(settled);
+  }
 
   const runAction = useCallback(async (nodeId: NodeId, label: string, name: string, action: ContainerAction) => {
     setBusy(true);
@@ -201,7 +211,7 @@ export const WorkloadsView = memo(function WorkloadsView({ nodes }: WorkloadsVie
           <div className="panel-title">
             <Box size={14} color="var(--spark0)" />
             DOCKER CONTAINERS
-            <span className="nav-badge mono">{countContainers(listedNodes)}</span>
+            <span className="nav-badge mono">{rowCount}</span>
           </div>
           <div className="btn-row">
             {filters.map((f) => (
@@ -227,8 +237,10 @@ export const WorkloadsView = memo(function WorkloadsView({ nodes }: WorkloadsVie
         </div>
 
         <ContainerTable
-          nodes={listedNodes}
-          long={long}
+          nodes={visibleNodes}
+          onlyRunning={onlyRunning}
+          count={rowCount}
+          long={long === true}
           busy={busy}
           onLogs={openLogs}
           onAction={runAction}

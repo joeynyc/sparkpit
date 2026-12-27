@@ -76,26 +76,34 @@ const ContainerRow = memo(function ContainerRow({
   );
 });
 
+export const listedContainers = (containers: ContainerInfo[], onlyRunning: boolean) =>
+  onlyRunning ? containers.filter((c) => c.state === "running") : containers;
+
 type SparkRowsProps = RowActions & Pick<NodeSnapshot, "label" | "accent" | "containers"> & {
   nodeId: NodeId;
+  onlyRunning: boolean;
 };
 
 /** One Spark's containers; renders only when that Spark's list changes. */
-const SparkRows = memo(function SparkRows({ containers, ...row }: SparkRowsProps) {
+const SparkRows = memo(function SparkRows({ containers, onlyRunning, ...row }: SparkRowsProps) {
+  const listed = listedContainers(containers, onlyRunning);
   return (
-    <tbody style={{ "--rows": containers.length } as CSSProperties}>
-      {containers.map((container) => <ContainerRow key={container.id} {...row} {...container} />)}
+    <tbody style={{ "--rows": listed.length } as CSSProperties}>
+      {listed.map((container) => <ContainerRow key={container.id} {...row} {...container} />)}
     </tbody>
   );
 });
 
 interface ContainerTableProps extends RowActions {
   nodes: NodeSnapshot[];
+  onlyRunning: boolean;
+  /** Rows in the whole list. */
+  count: number;
   /** Lets the browser skip Sparks that are off screen; see `.data-table.long`. */
   long: boolean;
 }
 
-export function ContainerTable({ nodes, long, ...actions }: ContainerTableProps) {
+export function ContainerTable({ nodes, count, long, ...rest }: ContainerTableProps) {
   // Building thousands of rows takes a while, so a long list adds one Spark at a time.
   const [ready, setReady] = useState(1);
   const drawn = long ? Math.min(ready, nodes.length) : nodes.length;
@@ -120,9 +128,9 @@ export function ContainerTable({ nodes, long, ...actions }: ContainerTableProps)
           </tr>
         </thead>
         {nodes.slice(0, drawn).map(({ id, label, accent, containers }) => (
-          <SparkRows key={id} nodeId={id} label={label} accent={accent} containers={containers} {...actions} />
+          <SparkRows key={id} nodeId={id} label={label} accent={accent} containers={containers} {...rest} />
         ))}
-        {nodes.every((node) => node.containers.length === 0) && (
+        {count === 0 && (
           <tbody>
             <tr>
               <td colSpan={7} className="empty">
