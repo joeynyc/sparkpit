@@ -124,7 +124,6 @@ async function pingOnce(ip: string): Promise<number | null> {
 
 export class FleetCollector {
   private nodes = perNode(emptySnapshot);
-  private history = perNode<HistoryPoint[]>(() => []);
   /** Points recorded since the last tick was sent. */
   private pendingPoints = perNode<HistoryPoint[]>(() => []);
   private dirtyNodes = new Set<NodeId>();
@@ -143,15 +142,20 @@ export class FleetCollector {
   private constructor(
     private readonly onTick: (tick: FleetTick) => void,
     private readonly agentSource: string,
-    private localHost: LocalHostSnapshot
+    private localHost: LocalHostSnapshot,
+    private readonly history: Record<NodeId, HistoryPoint[]>
   ) {}
 
-  /** Connects to each configured node and starts emitting periodic ticks. */
-  static async start(onTick: (tick: FleetTick) => void): Promise<FleetCollector> {
+  /** Connects to each configured node and starts emitting periodic ticks. New points are added to `history`. */
+  static async start(
+    onTick: (tick: FleetTick) => void,
+    history: Record<NodeId, HistoryPoint[]> = perNode(() => [])
+  ): Promise<FleetCollector> {
     const collector = new FleetCollector(
       onTick,
       await Bun.file(AGENT_SOURCE).text(),
-      await sampleLocalHost()
+      await sampleLocalHost(),
+      history
     );
     for (const id of NODE_IDS) void collector.streamNode(id);
     collector.timers.push(

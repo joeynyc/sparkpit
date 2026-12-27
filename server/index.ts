@@ -2,8 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import type { FleetTick, NodeId, NodeUpdate, ServerMessage } from "../shared/types";
 import { FleetBusyError, FleetCollector } from "./collector";
-import { NODES, NODE_IDS, SERVER_PORT } from "./config";
+import { HISTORY_FILE, NODES, NODE_IDS, SERVER_PORT } from "./config";
 import { ProbeError } from "./fabric-probe";
+import { loadHistory, saveHistory } from "./history-file";
 import {
   type AccessDenial,
   checkAccess,
@@ -20,6 +21,7 @@ const MAX_TERMINALS = 8;
 const MAX_COMMAND_LENGTH = 4096;
 const MAX_REQUEST_BODY_BYTES = 64 * 1024;
 const MAX_WS_BACKLOG_BYTES = 4 * 1024 * 1024;
+const HISTORY_SAVE_INTERVAL_MS = 30_000;
 
 type WsData =
   | { kind: "telemetry"; sparseNodes: boolean }
@@ -133,7 +135,7 @@ function broadcastTick(tick: FleetTick): void {
   }
 }
 
-collector = await FleetCollector.start(broadcastTick);
+collector = await FleetCollector.start(broadcastTick, loadHistory(HISTORY_FILE, NODES));
 
 async function handleApi(req: Request, url: URL): Promise<Response> {
   const route = `${req.method} ${url.pathname}`;
@@ -358,9 +360,14 @@ console.log(`SparkPit Control Plane listening on http://127.0.0.1:${server.port}
 console.log("Open this link once to authorize your browser:");
 console.log(`  http://127.0.0.1:${server.port}/auth?token=${policy.token}`);
 
+const saveCharts = () => saveHistory(HISTORY_FILE, NODES, collector.getPayload().history);
+// A crash, a closed terminal window or a `bun --watch` restart never reaches shutdown().
+setInterval(saveCharts, HISTORY_SAVE_INTERVAL_MS);
+
 function shutdown(): void {
   collector.stop();
   server.stop();
+  saveCharts();
   process.exit(0);
 }
 process.on("SIGINT", shutdown);
