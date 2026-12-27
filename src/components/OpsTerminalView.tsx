@@ -5,6 +5,7 @@ import { Play, Radio, RotateCw, Terminal as TermIcon, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ExecResult, NodeId, NodeSnapshot } from "../../shared/types";
 import { errorMessage, postJson } from "../api";
+import { arrive, firstPanes, togglePane } from "../utils/panes";
 
 type TerminalFrame = { type: "output"; data: string } | { type: "exit"; code: number };
 
@@ -151,10 +152,7 @@ interface OpsTerminalViewProps {
 
 export default function OpsTerminalView({ nodes, visible, requestedNodeId }: OpsTerminalViewProps) {
   const nodeIds = Object.keys(nodes);
-  const [openIds, setOpenIds] = useState<NodeId[]>(() => {
-    if (requestedNodeId !== undefined) return nodeIds.filter((id) => id === requestedNodeId);
-    return nodeIds.length <= 2 ? nodeIds : [];
-  });
+  const [panes, setPanes] = useState(() => firstPanes(nodeIds, requestedNodeId));
   const [command, setCommand] = useState(DEFAULT_COMMAND);
   // Independent of the open panes: a command goes to the whole fleet unless a node was singled out.
   const [targets, setTargets] = useState<NodeId[]>(() =>
@@ -170,20 +168,25 @@ export default function OpsTerminalView({ nodes, visible, requestedNodeId }: Ops
     setSockets((prev) => prev[id] === socket ? prev : { ...prev, [id]: socket });
   }, []);
 
-  // On a later visit the requested pane joins the open ones, and commands go to that node only.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only an arrival counts, not a nav click while already here
   useEffect(() => {
-    if (requestedNodeId === undefined) return;
-    setOpenIds((prev) => prev.includes(requestedNodeId) ? prev : [...prev, requestedNodeId]);
-    setTargets([requestedNodeId]);
+    if (!visible) return;
+    setPanes((prev) => arrive(prev, requestedNodeId));
     setSyncInput("");
-  }, [requestedNodeId]);
+    if (requestedNodeId === undefined) return;
+    // Text written for other nodes must not be one click away from running on this one.
+    setTargets([requestedNodeId]);
+    setCommand(DEFAULT_COMMAND);
+  }, [visible]);
 
-  const paneIds = nodeIds.filter((id) => openIds.includes(id));
-  const recipients = paneIds.map((id) => sockets[id]).filter((ws): ws is WebSocket => ws !== undefined);
-  const allLive = paneIds.length > 0 && recipients.length === paneIds.length;
+  const paneIds = nodeIds.filter((id) => panes.open.includes(id));
+  const recipientIds = paneIds.filter((id) => panes.recipients.includes(id));
+  const recipients = recipientIds.map((id) => sockets[id]).filter((ws): ws is WebSocket => ws !== undefined);
+  const allLive = recipientIds.length > 0 && recipients.length === recipientIds.length;
+  const leftOut = paneIds.length - recipientIds.length;
 
-  const togglePane = (id: NodeId) => {
-    setOpenIds((prev) => prev.includes(id) ? prev.filter((openId) => openId !== id) : [...prev, id]);
+  const toggle = (id: NodeId) => {
+    setPanes((prev) => togglePane(prev, id));
     // A draft intended for the old recipient set must not follow the operator to a new one.
     setSyncInput("");
   };
@@ -328,12 +331,12 @@ export default function OpsTerminalView({ nodes, visible, requestedNodeId }: Ops
             <TermIcon size={14} color="var(--spark1)" />
             INTERACTIVE SSH TERMINALS
           </div>
-          <span className="mono panel-note">{recipients.length}/{paneIds.length} PANES LIVE</span>
+          <span className="mono panel-note">{paneIds.filter((id) => sockets[id]).length}/{paneIds.length} PANES LIVE</span>
         </div>
         <div className="panel-body stack tight">
           <div className="btn-row tight">
             {nodeIds.map((id) => {
-              const open = openIds.includes(id);
+              const open = panes.open.includes(id);
               return (
                 <button
                   type="button"
@@ -341,7 +344,7 @@ export default function OpsTerminalView({ nodes, visible, requestedNodeId }: Ops
                   className={`btn btn-sm ${open ? "btn-primary" : ""}`}
                   aria-pressed={open}
                   title={`${open ? "Close" : "Open"} terminal for ${id}`}
-                  onClick={() => togglePane(id)}
+                  onClick={() => toggle(id)}
                 >
                   {open ? "CLOSE" : "OPEN"} · {nodes[id].label}
                 </button>
@@ -349,9 +352,10 @@ export default function OpsTerminalView({ nodes, visible, requestedNodeId }: Ops
             })}
           </div>
           <label htmlFor="terminal-broadcast" className="mono panel-note secondary">
-            BROADCAST TO: {paneIds.length
-              ? paneIds.map((id) => `${nodes[id].label} (${id})`).join(" · ")
-              : "NO OPEN TERMINALS"}
+            BROADCAST TO: {recipientIds.length
+              ? recipientIds.map((id) => `${nodes[id].label} (${id})`).join(" · ")
+              : "NO TERMINALS"}
+            {leftOut > 0 && ` · NOT TO ${leftOut} OTHER OPEN`}
           </label>
           <form
             className="cmd-form"
@@ -369,7 +373,7 @@ export default function OpsTerminalView({ nodes, visible, requestedNodeId }: Ops
               placeholder={allLive ? "Send a line to the listed terminals..." : "Open terminals; all listed panes must be live to send."}
             />
             <button type="submit" className="btn btn-sm btn-primary" disabled={!allLive || !syncInput.trim()}>
-              SYNC SEND
+              SYNC SEND TO {recipientIds.length}
             </button>
           </form>
         </div>
@@ -383,7 +387,7 @@ export default function OpsTerminalView({ nodes, visible, requestedNodeId }: Ops
             visible={visible}
             requested={id === requestedNodeId}
             onSocketChange={onSocketChange}
-            onClose={() => togglePane(id)}
+            onClose={() => toggle(id)}
           />
         ))}
       </div>
