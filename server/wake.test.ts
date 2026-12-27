@@ -9,10 +9,13 @@ import path from "node:path";
 import type { ExecResult, FleetTick } from "../shared/types";
 
 const TICK_MS = 250;
+const RETRY_MS = 2500;
 const HOUR_MS = 3_600_000;
 
 interface FakeProcess {
   cmd: string[];
+  /** When it was started, on the monotonic clock. */
+  at: number;
   signals: unknown[];
   write(text: string): void;
   /** Ends the process and closes its output. */
@@ -20,6 +23,8 @@ interface FakeProcess {
 }
 
 const spawned: FakeProcess[] = [];
+/** Called for each process, for tests that script how ssh behaves. */
+let onSpawn: ((proc: FakeProcess) => void) | undefined;
 const spawn = spyOn(Bun, "spawn").mockImplementation(((cmd: string[]) => {
   let out!: ReadableStreamDefaultController<Uint8Array>;
   const stdout = new ReadableStream<Uint8Array>({
@@ -28,18 +33,23 @@ const spawn = spyOn(Bun, "spawn").mockImplementation(((cmd: string[]) => {
     },
   });
   const { promise: exited, resolve } = Promise.withResolvers<number>();
+  let closed = false;
   const proc: FakeProcess = {
     cmd,
+    at: mono,
     signals: [],
     write: (text) => out.enqueue(new TextEncoder().encode(text)),
     exit: (code) => {
+      if (closed) return;
+      closed = true;
       out.close();
       resolve(code);
     },
   };
   spawned.push(proc);
   // Tools that only describe the control host report nothing.
-  if (cmd[0] !== "ssh" && cmd[0] !== "ping") out.close();
+  if (cmd[0] !== "ssh" && cmd[0] !== "ping") proc.exit(0);
+  onSpawn?.(proc);
   return {
     stdout,
     stderr: new Blob([]).stream(),
@@ -52,20 +62,24 @@ const spawn = spyOn(Bun, "spawn").mockImplementation(((cmd: string[]) => {
   };
 }) as unknown as typeof Bun.spawn);
 
-/** Ends of the waits before a retry. */
-const waits: (() => void)[] = [];
+// Two clocks: `mono` drives the timers, and `wall` is what Date.now() adds to it.
+let mono = 1_000_000;
+let wall = 1_800_000_000_000;
+let timers: { at: number; run: () => void }[] = [];
 const sleep = spyOn(Bun, "sleep").mockImplementation(((ms: number) => {
-  expect(ms).toBe(2500);
   const { promise, resolve } = Promise.withResolvers<void>();
-  waits.push(resolve);
+  timers.push({ at: mono + ms, run: resolve });
   return promise;
 }) as typeof Bun.sleep);
+const setTimeoutSpy = spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms: number) => {
+  timers.push({ at: mono + ms, run });
+}) as unknown as typeof setTimeout);
 const intervals = new Map<number, () => void>();
 const setIntervalSpy = spyOn(globalThis, "setInterval").mockImplementation(((run: () => void, ms: number) => {
   intervals.set(ms, run);
 }) as unknown as typeof setInterval);
-let clock = 1_800_000_000_000;
-const now = spyOn(Date, "now").mockImplementation(() => clock);
+const now = spyOn(Date, "now").mockImplementation(() => wall + mono);
+const monotonic = spyOn(performance, "now").mockImplementation(() => mono);
 
 const configDir = mkdtempSync(path.join(tmpdir(), "sparkpit-wake-"));
 const config = path.join(configDir, "fleet.json");
@@ -78,12 +92,13 @@ if (previousConfig === undefined) delete process.env.SPARKPIT_CONFIG;
 else process.env.SPARKPIT_CONFIG = previousConfig;
 
 afterAll(() => {
-  for (const spy of [spawn, sleep, setIntervalSpy, now]) spy.mockRestore();
+  for (const spy of [spawn, sleep, setTimeoutSpy, setIntervalSpy, now, monotonic]) spy.mockRestore();
   rmSync(configDir, { recursive: true, force: true });
 });
 beforeEach(() => {
   spawned.length = 0;
-  waits.length = 0;
+  timers = [];
+  onSpawn = undefined;
 });
 
 const sshCalls = (last: string) => spawned.filter(({ cmd }) => cmd[0] === "ssh" && cmd.at(-1)?.includes(last));
@@ -95,11 +110,27 @@ async function settle(): Promise<void> {
   for (let turn = 0; turn < 10; turn++) await new Promise(setImmediate);
 }
 
-/** Moves the clock and fires the tick that is due then. */
-async function tickAfter(ms: number): Promise<void> {
-  clock += ms;
+async function tick(): Promise<void> {
   intervals.get(TICK_MS)?.();
   await settle();
+}
+
+/** Lets `ms` pass, awake: every timer and tick runs when it is due. */
+async function pass(ms: number): Promise<void> {
+  const end = mono + ms;
+  while (mono < end) {
+    mono = Math.min(end, mono + TICK_MS);
+    const due = timers.filter(({ at }) => at <= mono);
+    timers = timers.filter(({ at }) => at > mono);
+    for (const { run } of due) run();
+    await tick();
+  }
+}
+
+/** The wall clock jumps, as it does during sleep or when the time is set. */
+async function jump(ms: number): Promise<void> {
+  wall += ms;
+  await tick();
 }
 
 const sample = (gpuUtil: number) =>
@@ -122,22 +153,25 @@ async function start() {
   return { collector, ticks, node, readings };
 }
 
-/** A stream that has reported for `seconds`, once a second. */
+/** A stream that reports once a second. */
 async function report(stream: FakeProcess, seconds: number): Promise<void> {
   for (let s = 0; s < seconds; s++) {
     stream.write(sample(1));
-    await tickAfter(1000);
+    await pass(1000);
   }
 }
 
+const execMany = (collector: Awaited<ReturnType<typeof start>>["collector"], name: string, count: number) =>
+  Array.from({ length: count }, () => collector.execOnNode("spark-0", name, 30_000));
+
 test("after a sleep the node goes offline at once and reconnects without waiting for the old stream", async () => {
   const { collector, ticks, node, readings } = await start();
-  await report(streams()[0], 2);
+  await report(streams()[0], 3);
   expect(node().connected).toBe(true);
   const sent = ticks.length;
 
-  await tickAfter(HOUR_MS);
-  expect(ticks[sent].nodes["spark-0"]).toMatchObject({ connected: false, error: expect.stringContaining("asleep") });
+  await jump(HOUR_MS);
+  expect(ticks[sent].nodes["spark-0"]).toMatchObject({ connected: false, error: expect.stringContaining("pause") });
   expect(streams()[0].signals).toEqual(["SIGKILL"]);
   expect(stops()).toHaveLength(1);
   // Until the old connection is retired, a new stream would join it.
@@ -145,7 +179,6 @@ test("after a sleep the node goes offline at once and reconnects without waiting
   stops()[0].exit(0);
   await settle();
   expect(streams()).toHaveLength(2);
-  expect(waits).toHaveLength(0);
 
   // The old output never ended, and nothing it still delivers counts.
   streams()[0].write(sample(99));
@@ -154,52 +187,58 @@ test("after a sleep the node goes offline at once and reconnects without waiting
   streams()[1].write(sample(2));
   await settle();
   expect(node()).toMatchObject({ connected: true, error: null });
-  expect(readings()).toEqual([1, 1, 2]);
+  expect(readings()).toEqual([1, 1, 1, 2]);
   const times = collector.getPayload().history["spark-0"].map((point) => point.ts);
-  expect(times[2] - times[1]).toBeGreaterThanOrEqual(HOUR_MS);
+  expect(times[3] - times[2]).toBeGreaterThanOrEqual(HOUR_MS);
   collector.stop();
 });
 
 test("a reading left over from before the sleep is not recorded, even if it arrives ahead of the tick", async () => {
   const { collector, node, readings } = await start();
-  await report(streams()[0], 1);
-  clock += HOUR_MS;
+  await report(streams()[0], 3);
+  wall += HOUR_MS;
   streams()[0].write(sample(99));
   await settle();
   expect(node().connected).toBe(false);
-  expect(readings()).toEqual([1]);
+  expect(readings()).toEqual([1, 1, 1]);
   expect(stops()).toHaveLength(1);
-  await tickAfter(TICK_MS);
+  await tick();
   expect(stops()).toHaveLength(1);
   collector.stop();
 });
 
 test("a pause of a few seconds or a clock set back changes nothing", async () => {
   const { collector, node } = await start();
-  await report(streams()[0], 1);
-  await tickAfter(9_000);
-  await tickAfter(-HOUR_MS);
-  await tickAfter(TICK_MS);
+  await report(streams()[0], 3);
+  await jump(9_000);
+  await jump(-HOUR_MS);
+  await pass(1000);
   expect(stops()).toHaveLength(0);
   expect(streams()).toHaveLength(1);
   expect(node().connected).toBe(true);
   collector.stop();
 });
 
-test("commands: a running one keeps its connection, a new one waits for the old connection to retire", async () => {
+test("commands: a running one keeps its connection, a new one waits until the node reports again", async () => {
   const { collector } = await start();
-  await report(streams()[0], 1);
-  const running = [1, 2].map((n) => collector.execOnNode("spark-0", `running-${n}`, 30_000));
+  await report(streams()[0], 3);
+  const running = execMany(collector, "running", 2);
   await settle();
+  expect(sshCalls("running")).toHaveLength(2);
 
   // Sent before the first tick after the sleep.
-  clock += HOUR_MS;
-  const sent = [1, 2].map((n) => collector.execOnNode("spark-0", `sent-${n}`, 30_000));
+  wall += HOUR_MS;
+  const sent = execMany(collector, "sent", 2);
   await settle();
-  expect(stops()).toHaveLength(1);
-  expect(sshCalls("sent")).toHaveLength(0);
   await expect(collector.execOnNode("spark-0", "fifth", 30_000)).rejects.toThrow("already has 4 commands");
   stops()[0].exit(255);
+  await settle();
+  // The network is not back: the first attempt fails, the next one works.
+  streams()[1].exit(255);
+  await settle();
+  await pass(RETRY_MS);
+  expect(sshCalls("sent")).toHaveLength(0);
+  streams()[2].write(sample(1));
   await settle();
   expect(sshCalls("sent")).toHaveLength(2);
 
@@ -214,44 +253,65 @@ test("commands: a running one keeps its connection, a new one waits for the old 
   expect(results[0].stdout).toBe("done\n");
   expect([...survivor.signals, ...lost.signals]).toEqual([]);
 
-  // All four slots are free again.
-  const next = Array.from({ length: 4 }, () => collector.execOnNode("spark-0", "next", 30_000));
+  // All four slots are free again, and nothing waits any more, not even while the node is offline.
+  streams()[2].exit(255);
   await settle();
+  const next = execMany(collector, "next", 4);
+  await settle();
+  expect(sshCalls("next")).toHaveLength(4);
   for (const proc of sshCalls("next")) proc.exit(0);
   expect(await Promise.all(next)).toHaveLength(4);
   collector.stop();
 });
 
+test("a command is tried after 10 s even if the node has not reported", async () => {
+  const { collector } = await start();
+  await report(streams()[0], 3);
+  await jump(HOUR_MS);
+  stops()[0].exit(0);
+  const [held] = execMany(collector, "held", 1);
+  await pass(9_750);
+  expect(sshCalls("held")).toHaveLength(0);
+  await pass(TICK_MS);
+  expect(sshCalls("held")).toHaveLength(1);
+  sshCalls("held")[0].exit(255);
+  expect((await held).exitCode).toBe(255);
+  collector.stop();
+});
+
+test("a command still waiting at the next sleep is refused, not run hours later", async () => {
+  const { collector } = await start();
+  await report(streams()[0], 3);
+  await jump(HOUR_MS);
+  const [held] = execMany(collector, "held", 1);
+  const refused = held.catch((err: Error) => err.message);
+  await jump(HOUR_MS);
+  expect(await refused).toContain("not run");
+  expect(sshCalls("held")).toHaveLength(0);
+  collector.stop();
+});
+
 test("a second sleep while the first is being handled still leaves one stream", async () => {
   const { collector } = await start();
-  await report(streams()[0], 1);
-  await tickAfter(HOUR_MS);
-  await tickAfter(HOUR_MS);
+  await report(streams()[0], 3);
+  await jump(HOUR_MS);
+  await jump(HOUR_MS);
   for (const stop of stops()) stop.exit(0);
-  await settle();
-  expect(stops()).toHaveLength(2);
+  await pass(RETRY_MS * 2);
   expect(streams()).toHaveLength(2);
   collector.stop();
 });
 
 test("a sleep during the wait before a retry replaces that retry", async () => {
   const { collector } = await start();
+  await pass(1000);
   streams()[0].exit(255);
-  await settle();
-  expect(waits).toHaveLength(1);
-  await tickAfter(HOUR_MS);
-  stops()[0].exit(255);
-  await settle();
+  await pass(500);
+  await jump(HOUR_MS);
+  onSpawn = (proc) => proc.cmd.includes("-O") && proc.exit(255);
+  await pass(RETRY_MS * 4);
   expect(streams()).toHaveLength(2);
-  waits[0]();
-  await settle();
-  expect(streams()).toHaveLength(2);
-
-  // The network is not back yet: the usual delay applies again.
-  streams()[1].exit(255);
-  await settle();
-  expect(streams()).toHaveLength(2);
-  expect(waits).toHaveLength(2);
+  expect(streams()[1].at - streams()[0].at).toBe(RETRY_MS);
   collector.stop();
 });
 
@@ -260,30 +320,101 @@ test("only a stream that was healthy is reopened without a delay", async () => {
   await report(streams()[0], 5);
   streams()[0].exit(255);
   await settle();
+  await pass(RETRY_MS - TICK_MS);
   expect(streams()).toHaveLength(1);
-  waits[0]();
-  await settle();
+  await pass(TICK_MS);
+  expect(streams()).toHaveLength(2);
 
   await report(streams()[1], 12);
   streams()[1].exit(255);
   await settle();
   expect(node().connected).toBe(false);
   expect(streams()).toHaveLength(3);
-  expect(waits).toHaveLength(1);
 
-  // The node is down: the attempt that follows a healthy stream is the only quick one.
+  // The node is down: the attempt that follows a healthy stream is the only quick one, even if the
+  // clock is set back to a time before that stream.
+  await jump(-HOUR_MS);
   streams()[2].exit(255);
   await settle();
+  await pass(RETRY_MS - TICK_MS);
   expect(streams()).toHaveLength(3);
-  expect(waits).toHaveLength(2);
+  await pass(TICK_MS);
+  expect(streams()).toHaveLength(4);
   collector.stop();
 });
 
 test("stopping while a connection is being retired opens no new stream", async () => {
   const { collector } = await start();
-  await tickAfter(HOUR_MS);
+  await report(streams()[0], 3);
+  await jump(HOUR_MS);
   collector.stop();
   stops()[0].exit(0);
   await settle();
   expect(streams()).toHaveLength(1);
 });
+
+/** How a stream behaves: how long it reports before it ends, or null if it never does. */
+const SSH_ENDINGS: Record<string, (random: () => number) => number | null> = {
+  "refuses at once": () => 0,
+  "drops soon": () => 1000,
+  "drops after 11 s": () => 11_000,
+  "stays up": () => null,
+  "does any of these": (random) => [0, 0, 1000, 11_000, null][Math.floor(random() * 5)],
+};
+const CLOCK_STEPS_MS: Record<string, number[]> = {
+  "never steps": [],
+  "steps back": [-2_000, -30_000, -HOUR_MS],
+  "steps forward": [2_000, 30_000, HOUR_MS],
+  "steps both ways": [-HOUR_MS, -30_000, -11_000, -2_000, 2_000, 11_000, 30_000, HOUR_MS],
+};
+
+for (const [behaviour, ending] of Object.entries(SSH_ENDINGS)) {
+  for (const [stepping, steps] of Object.entries(CLOCK_STEPS_MS)) {
+    for (const everyTicks of steps.length ? [1, 7, 80] : [1]) {
+      test(`streams start at least 2.5 s apart: ssh ${behaviour}, the clock ${stepping} (1 in ${everyTicks} ticks)`, async () => {
+        // A fixed seed, so a failure repeats.
+        let seed = 42;
+        const random = () => {
+          seed = (seed * 48_271) % 2_147_483_647;
+          return seed / 2_147_483_647;
+        };
+        const live = new Map<FakeProcess, number | null>();
+        onSpawn = (proc) => {
+          if (proc.cmd.includes("-O")) proc.exit(0);
+          else if (proc.cmd[0] === "ssh") {
+            const lasts = ending(random);
+            if (lasts === 0) proc.exit(255);
+            else live.set(proc, lasts);
+          }
+        };
+        const { collector } = await start();
+        const from = mono;
+        for (let ticks = 0; ticks < 720; ticks++) {
+          if (steps.length && random() < 1 / everyTicks) await jump(steps[Math.floor(random() * steps.length)]);
+          for (const [proc, lasts] of live) {
+            if (proc.signals.length) live.delete(proc);
+            else if (lasts !== null && mono - proc.at >= lasts) {
+              live.delete(proc);
+              proc.exit(255);
+            } else if (ticks % 4 === 0) proc.write(sample(1));
+          }
+          await pass(TICK_MS);
+        }
+        const starts = streams().map(({ at }) => at);
+        const gaps = starts.slice(1).map((at, i) => at - starts[i]);
+        expect(Math.min(...gaps, RETRY_MS)).toBe(RETRY_MS);
+        expect(stops().length).toBeLessThanOrEqual(starts.length);
+        // It never gives up either: after the last step a node that accepts is back.
+        onSpawn = (proc) => {
+          if (proc.cmd.includes("-O")) proc.exit(0);
+          else if (proc.cmd[0] === "ssh") proc.write(sample(1));
+        };
+        for (const proc of live.keys()) proc.exit(255);
+        await pass(RETRY_MS * 2);
+        expect(collector.getPayload().nodes["spark-0"].connected).toBe(true);
+        expect(mono - from).toBeGreaterThanOrEqual(180_000);
+        collector.stop();
+      });
+    }
+  }
+}
