@@ -20,9 +20,10 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return readJson<T>(await fetch(path, init));
 }
 
-export function postJson<T>(path: string, payload: unknown): Promise<T> {
+export function postJson<T>(path: string, payload: unknown, signal?: AbortSignal): Promise<T> {
   return api<T>(path, {
     method: "POST",
+    signal,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
@@ -31,7 +32,7 @@ export function postJson<T>(path: string, payload: unknown): Promise<T> {
 // The server may be silent for 45 s: up to 10 s holding a command after a wake, then its 35 s limit for any
 // node. With a margin on top, a longer silence means that it is gone. Keep this below its idleTimeout. The browser
 // may never be told: Vite's dev proxy, for one, keeps its side open when the server dies.
-const MAX_SILENCE_MS = 55_000;
+export const MAX_SILENCE_MS = 55_000;
 
 function parseResult(line: string): ExecResult | null {
   try {

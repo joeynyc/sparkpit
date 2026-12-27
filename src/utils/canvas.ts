@@ -10,6 +10,5 @@ export function prepareCanvas(
   canvas.width = Math.floor(width * dpr);
   canvas.height = Math.floor(height * dpr);
   ctx.scale(dpr, dpr);
-  ctx.clearRect(0, 0, width, height);
   return { ctx, width };
 }

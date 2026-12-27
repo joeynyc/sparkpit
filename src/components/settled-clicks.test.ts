@@ -18,13 +18,16 @@ interface Page {
 
 /** A 600 px high window on a page with content, one button per row, and more content. */
 function page(rows: string[], { above = 100, below = 800, scrolled = 0, left = 900, tableScrolled = 0, covered = 54 }: Page = {}) {
-  const buttons = rows.map((name, i) => [name, { x: left - tableScrolled, y: above + i * ROW - scrolled }] as const);
+  const buttons = rows.map((name, i) => {
+    const rowTop = above + i * ROW - scrolled;
+    return [name, { x: left - tableScrolled, y: rowTop + 8, rowTop, rowBottom: rowTop + ROW }] as const;
+  });
   return {
     x: { scrolled: tableScrolled, content: 1200, visible: 1000 },
     y: { scrolled, content: above + rows.length * ROW + below, visible: 600 },
     covered,
     table: { top: above - scrolled, height: rows.length * ROW },
-    buttons: new Map(buttons.filter(([, { y }]) => y > -ROW && y < 600)),
+    buttons: new Map(buttons.filter(([, { rowTop, rowBottom }]) => rowBottom > 0 && rowTop < 600)),
   } satisfies View<string>;
 }
 
@@ -42,6 +45,24 @@ test("an unchanged page and the operator's own scrolling unsettle nothing", () =
   expect(unsettled(page(names), page(names, { scrolled: 130 }))).toEqual([]);
   expect(unsettled(page(names), page(names, { scrolled: 1200 }))).toEqual([]);
   expect(unsettled(page(names), page(names, { tableScrolled: 80 }))).toEqual([]);
+});
+
+test("scrolling down does not settle replacements even in the last partially visible row", () => {
+  // Row 17 starts at 599, with the button itself below the window.
+  const from = page(names, { scrolled: 181 });
+  const rows = [...names];
+  rows[8] = "start 8";
+  rows[17] = "start 17";
+  expect(unsettled(from, page(rows, { scrolled: 301 }))).toEqual(["start 8", "start 17"]);
+});
+
+test("scrolling up does not settle replacements even in the first partially visible row", () => {
+  // Only the bottom pixel of row 4 was in the window.
+  const from = page(names, { scrolled: 299 });
+  const rows = [...names];
+  rows[4] = "start 4";
+  rows[8] = "start 8";
+  expect(unsettled(from, page(rows, { scrolled: 179 }))).toEqual(["start 4", "start 8"]);
 });
 
 test("content that appears or goes above the table unsettles every button", () => {

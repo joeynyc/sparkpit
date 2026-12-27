@@ -143,9 +143,14 @@ export class AgentLines {
    */
   next(): string | null {
     const text = this.text ?? this.inflater?.next() ?? null;
-    if (text === null) return null;
+    if (text === null) {
+      // Report an oversized tail only after delivering the complete lines before it.
+      if (this.unfinished.length > MAX_LINE_CHARS) throw tooLong();
+      return null;
+    }
     const start = this.at;
     const newline = text.indexOf("\n", start);
+    if ((newline === -1 ? text.length : newline) - start > MAX_LINE_CHARS) throw tooLong();
     if (newline === -1) {
       this.text = null;
       this.at = 0;

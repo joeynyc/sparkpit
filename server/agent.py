@@ -568,16 +568,18 @@ def classify_interfaces():
 
 def read_interfaces(roles, addrs, prev_counters, elapsed):
     interfaces = []
+    counters = {}  # Only consecutive observations can share the sample interval.
     for name, role in roles:
         base = f"/sys/class/net/{name}"
-        rx = read_int(f"{base}/statistics/rx_bytes")
-        tx = read_int(f"{base}/statistics/tx_bytes")
+        rx = read_int(f"{base}/statistics/rx_bytes", None)
+        tx = read_int(f"{base}/statistics/tx_bytes", None)
         rx_bps = tx_bps = 0.0
-        if name in prev_counters and elapsed > 0:
-            prev_rx, prev_tx = prev_counters[name]
-            rx_bps = max(0.0, (rx - prev_rx) / elapsed)
-            tx_bps = max(0.0, (tx - prev_tx) / elapsed)
-        prev_counters[name] = (rx, tx)
+        if rx is not None and tx is not None:
+            counters[name] = (rx, tx)
+            if name in prev_counters and elapsed > 0:
+                prev_rx, prev_tx = prev_counters[name]
+                rx_bps = max(0.0, (rx - prev_rx) / elapsed)
+                tx_bps = max(0.0, (tx - prev_tx) / elapsed)
         interfaces.append(
             {
                 "name": name,
@@ -587,13 +589,13 @@ def read_interfaces(roles, addrs, prev_counters, elapsed):
                 "operstate": read_file(f"{base}/operstate", "unknown"),
                 # The kernel reports -1 (or an error) while the link is down.
                 "speedMbps": max(0, read_int(f"{base}/speed")),
-                "rxBytes": rx,
-                "txBytes": tx,
+                "rxBytes": rx or 0,
+                "txBytes": tx or 0,
                 "rxBps": round(rx_bps, 1),
                 "txBps": round(tx_bps, 1),
             }
         )
-    return interfaces
+    return interfaces, counters
 
 
 # --- Workloads -------------------------------------------------------------
@@ -759,6 +761,7 @@ def main():
         gpu, gpu_allocated = values["gpu"]
         gpu_unread = "gpu" in stale and stale["gpu"] is None
         roles, addrs = values["interfaces"]
+        interfaces, prev_net = read_interfaces(roles, addrs, prev_net, elapsed)
         memory = read_memory()
         memory["gpuAllocatedBytes"] = gpu_allocated
         thermals, fans = read_hwmon(None if gpu_unread else gpu["tempC"])
@@ -775,7 +778,7 @@ def main():
             "thermals": thermals,
             "fansRpm": fans,
             "disk": disk,
-            "interfaces": read_interfaces(roles, addrs, prev_net, elapsed),
+            "interfaces": interfaces,
             "containers": values["containers"],
             "topProcesses": values["topProcesses"],
             "ports": values["ports"],

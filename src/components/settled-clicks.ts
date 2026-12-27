@@ -27,7 +27,7 @@ export interface View<Button> {
   table: { top: number; height: number };
   /** Down to here the bars that stay at the top of the window cover what scrolls under them. */
   covered: number;
-  buttons: Map<Button, { x: number; y: number }>;
+  buttons: Map<Button, { x: number; y: number; rowTop: number; rowBottom: number }>;
 }
 
 export interface SettledView<Button> extends View<Button> {
@@ -56,13 +56,19 @@ export function settle<Button>(
 ): SettledView<Button> {
   const since = new Map<Button, number>();
   const arrived: Button[] = [];
+  const scroll = before && sameSize(before.y, now.y) ? now.y.scrolled - before.y.scrolled : 0;
   let moved = !before || !near(before.table.height, now.table.height) ||
     !stayed(before.table.top, now.table.top, before.y, now.y);
   const uncovered = before !== undefined && now.covered < before.covered - 1;
   for (const [button, place] of now.buttons) {
     const old = before?.buttons.get(button);
     if (!before || !old) {
-      arrived.push(button);
+      // Project the whole row back into the previous window. Even a sliver in view
+      // means we already saw its actions, so a new button there is a replacement.
+      const entered = scroll > 1 ? place.rowTop + scroll >= now.y.visible :
+        scroll < -1 && place.rowBottom + scroll <= 0;
+      if (entered) arrived.push(button);
+      else since.set(button, time);
     } else if (uncovered && old.y < before.covered) {
       since.set(button, time + UNCOVERED_EXTRA_MS);
     } else if (stayed(old.x, place.x, before.x, now.x) && stayed(old.y, place.y, before.y, now.y)) {
@@ -72,10 +78,7 @@ export function settle<Button>(
       since.set(button, time);
     }
   }
-  // Scrolling brings buttons into view that were in their place all along.
-  const scrolledIn = before !== undefined && !moved && sameSize(before.y, now.y) &&
-    !near(before.y.scrolled, now.y.scrolled);
-  for (const button of arrived) since.set(button, scrolledIn ? -Infinity : time);
+  for (const button of arrived) since.set(button, moved ? time : -Infinity);
   return { ...now, since };
 }
 
@@ -83,20 +86,22 @@ export function settle<Button>(
 function viewOf(scroller: HTMLElement): View<Element> {
   const page = document.documentElement;
   const table = scroller.getBoundingClientRect();
-  const buttons = new Map<Element, { x: number; y: number }>();
+  const buttons: View<Element>["buttons"] = new Map();
   for (const { rows } of scroller.querySelectorAll("tbody")) {
     const body = rows[0]?.parentElement?.getBoundingClientRect();
-    if (!body || body.bottom < 0 || body.top > window.innerHeight) continue;
+    if (!body || body.bottom <= 0 || body.top >= window.innerHeight) continue;
     let first = 0;
     for (let end = rows.length; first < end; ) {
       const middle = (first + end) >> 1;
-      if (rows[middle].getBoundingClientRect().bottom < 0) first = middle + 1;
+      if (rows[middle].getBoundingClientRect().bottom <= 0) first = middle + 1;
       else end = middle;
     }
-    for (let i = first; i < rows.length && rows[i].getBoundingClientRect().top <= window.innerHeight; i++) {
+    for (let i = first; i < rows.length; i++) {
+      const { top: rowTop, bottom: rowBottom } = rows[i].getBoundingClientRect();
+      if (rowTop >= window.innerHeight) break;
       for (const button of rows[i].querySelectorAll("[data-action]")) {
         const { left, top } = button.getBoundingClientRect();
-        buttons.set(button, { x: left, y: top });
+        buttons.set(button, { x: left, y: top, rowTop, rowBottom });
       }
     }
   }

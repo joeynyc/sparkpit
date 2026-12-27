@@ -1,5 +1,5 @@
 import type { ContainerInfo, ExecResult, NodeId } from "../shared/types";
-import { postJson } from "./api";
+import { MAX_SILENCE_MS, postJson } from "./api";
 import { actionProblem, requestProblem } from "./utils/outcome";
 
 export type ContainerAction = "start" | "stop" | "restart";
@@ -50,11 +50,17 @@ export class ContainerActions {
     this.update({ running: { ...before, [nodeId]: [...acting, container] } });
 
     const what = `docker ${action} ${name} on ${label}`;
+    const request = new AbortController();
+    const giveUp = () => request.abort(new Error(`no result after ${MAX_SILENCE_MS / 1000} s`));
+    const timer = setTimeout(giveUp, MAX_SILENCE_MS);
     let problem: string | null;
     try {
-      problem = actionProblem(what, await postJson<ExecResult>("/api/containers/action", { nodeId, name, action }));
+      const result = await postJson<ExecResult>("/api/containers/action", { nodeId, name, action }, request.signal);
+      problem = actionProblem(what, result);
     } catch (err) {
-      problem = requestProblem(what, err);
+      problem = requestProblem(what, request.signal.aborted ? request.signal.reason : err);
+    } finally {
+      clearTimeout(timer);
     }
 
     const key = `${nodeId}/${name}`;

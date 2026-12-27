@@ -27,17 +27,20 @@ function fingerprint(patterns: string[], seed = ""): string {
   return hash.digest("hex");
 }
 
+const args = process.argv.slice(2);
+const flag = args.indexOf("--if-changed");
+if (flag !== -1) args.splice(flag, 1);
+// Extra Vite arguments can change the output, so never read or write a stamp for them.
+const cacheable = args.length === 0;
 // Vite compiles these variables into the client.
 const env = Object.entries(process.env).filter(([key]) => /^(NODE_ENV$|VITE_)/.test(key)).sort();
-const inputs = fingerprint(INPUTS, JSON.stringify(env));
+const inputs = cacheable ? fingerprint(INPUTS, JSON.stringify(env)) : "";
 // Hashing the output as well catches deleted, damaged and half-written assets.
 const stamp = () => `${inputs} ${fingerprint(["dist/**/*"])}\n`;
 
-const args = process.argv.slice(2);
-if (args[0] === "--if-changed") {
+if (cacheable && flag !== -1) {
   const saved = Bun.file(path.join(ROOT, STAMP));
   if ((await saved.exists()) && (await saved.text()) === stamp()) process.exit(0);
-  args.shift();
 }
 
 rmSync(path.join(ROOT, STAMP), { force: true });
@@ -46,5 +49,4 @@ const build = Bun.spawnSync([path.join(ROOT, "node_modules/.bin/vite"), "build",
   stdio: ["inherit", "inherit", "inherit"],
 });
 if (!build.success) process.exit(build.exitCode || 1);
-// Extra Vite arguments can change the output, so such a build is never reused.
-if (args.length === 0) writeFileSync(path.join(ROOT, STAMP), stamp());
+if (cacheable) writeFileSync(path.join(ROOT, STAMP), stamp());

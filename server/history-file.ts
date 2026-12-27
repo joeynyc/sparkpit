@@ -57,7 +57,7 @@ export function loadHistory(file: string, nodes: Roster, now = Date.now()): Reco
     for (const [id, { sshHost }] of Object.entries(nodes)) {
       const entry = saved.nodes[id];
       // The slot may have been given to another Spark since.
-      if (entry?.sshHost === sshHost) history[id] = usablePoints(entry.points, now);
+      if (entry?.sshHost === sshHost && Array.isArray(entry.points)) history[id] = usablePoints(entry.points, now);
     }
   } catch {
     // first launch, or a damaged file
@@ -68,13 +68,22 @@ export function loadHistory(file: string, nodes: Roster, now = Date.now()): Reco
 /** Newest first, so points from before the clock was set back are dropped, not drawn over later ones. */
 function usablePoints(points: HistoryPoint[], now: number): HistoryPoint[] {
   const usable: HistoryPoint[] = [];
+  let i = points.length;
+  function previousPoint() {
+    while (i > 0) {
+      const point = points[--i];
+      if (point && FIELDS.every((field) => Number.isFinite(point[field]))) return point;
+    }
+    return undefined;
+  }
+
   let next = now;
-  for (let i = points.length - 1; i >= 0 && usable.length < HISTORY_LIMIT; i--) {
-    const point = points[i];
-    if (!FIELDS.every((field) => Number.isFinite(point[field]))) continue;
+  let previous = previousPoint();
+  while (previous && usable.length < HISTORY_LIMIT) {
+    const point = previous;
+    previous = previousPoint();
     if (point.ts > next || point.ts <= now - HISTORY_WINDOW_MS) continue;
     // Older than the point before it, which itself is in order: a clock that jumped back for one sample.
-    const previous = points[i - 1];
     if (previous && previous.ts > point.ts && previous.ts <= next) continue;
     usable.push(point);
     next = point.ts;

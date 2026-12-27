@@ -86,7 +86,6 @@ export async function readCapped(
     const room = maxBytes - size;
     if (value.byteLength > room) {
       chunks.push(value.subarray(0, room));
-      size = maxBytes;
       truncated = true;
       onOverflow?.();
     } else {

@@ -43,38 +43,30 @@ export function Sparkline({ values, max, color, height, unit }: SparklineProps) 
     const padBottom = 4;
     const usableH = height - padTop - padBottom;
     const stepX = width / (values.length - 1);
-    const points = values.map((v, i) => ({
-      x: i * stepX,
-      y: padTop + (1 - Math.max(0, v) / peak) * usableH,
-    }));
+    const trace = new Path2D();
+    let y = 0;
+    for (let i = 0; i < values.length; i++) {
+      y = padTop + (1 - Math.max(0, values[i]) / peak) * usableH;
+      trace.lineTo(i * stepX, y);
+    }
 
     // Area gradient
     const grad = ctx.createLinearGradient(0, padTop, 0, height);
     grad.addColorStop(0, `${color}33`);
     grad.addColorStop(1, `${color}03`);
 
-    ctx.beginPath();
-    ctx.moveTo(points[0].x, height);
-    for (const pt of points) ctx.lineTo(pt.x, pt.y);
-    ctx.lineTo(points[points.length - 1].x, height);
-    ctx.closePath();
+    const area = new Path2D(trace);
+    area.lineTo(width, height);
+    area.lineTo(0, height);
     ctx.fillStyle = grad;
-    ctx.fill();
+    ctx.fill(area);
 
-    // Signal trace
-    ctx.beginPath();
-    ctx.moveTo(points[0].x, points[0].y);
-    for (let i = 1; i < points.length; i++) {
-      ctx.lineTo(points[i].x, points[i].y);
-    }
     ctx.strokeStyle = color;
     ctx.lineWidth = 1.65;
-    ctx.stroke();
+    ctx.stroke(trace);
 
-    // Active head dot
-    const last = points[points.length - 1];
     ctx.beginPath();
-    ctx.arc(last.x - 1.5, last.y, 2.6, 0, Math.PI * 2);
+    ctx.arc(width - 1.5, y, 2.6, 0, Math.PI * 2);
     ctx.fillStyle = color;
     ctx.fill();
 

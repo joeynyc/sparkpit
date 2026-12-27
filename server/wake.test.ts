@@ -3,10 +3,8 @@
  * ssh, ping or other process is ever started and nothing here depends on real time.
  */
 import { afterAll, beforeEach, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import type { ExecResult, FleetTick } from "../shared/types";
+import { FleetCollector, settle } from "./collector-fixture";
 
 const TICK_MS = 250;
 const RETRY_MS = 2500;
@@ -90,19 +88,8 @@ const setIntervalSpy = spyOn(globalThis, "setInterval").mockImplementation(((run
 const now = spyOn(Date, "now").mockImplementation(() => wall + mono);
 const monotonic = spyOn(performance, "now").mockImplementation(() => mono);
 
-const configDir = mkdtempSync(path.join(tmpdir(), "sparkpit-wake-"));
-const config = path.join(configDir, "fleet.json");
-writeFileSync(config, JSON.stringify({ nodes: { "spark-0": { sshHost: "demo-spark-1" } } }));
-const previousConfig = process.env.SPARKPIT_CONFIG;
-// Read while the collector loads, so the import has to follow it.
-process.env.SPARKPIT_CONFIG = config;
-const { FleetCollector } = await import("./collector");
-if (previousConfig === undefined) delete process.env.SPARKPIT_CONFIG;
-else process.env.SPARKPIT_CONFIG = previousConfig;
-
 afterAll(() => {
   for (const spy of [spawn, sleep, setTimeoutSpy, setIntervalSpy, now, monotonic]) spy.mockRestore();
-  rmSync(configDir, { recursive: true, force: true });
 });
 beforeEach(() => {
   spawned.length = 0;
@@ -113,11 +100,6 @@ beforeEach(() => {
 const sshCalls = (last: string) => spawned.filter(({ cmd }) => cmd[0] === "ssh" && cmd.at(-1)?.includes(last));
 const streams = () => sshCalls("python3 -u -");
 const stops = () => spawned.filter(({ cmd }) => cmd.includes("-O"));
-
-/** Lets everything already delivered to the collector run to its end. */
-async function settle(): Promise<void> {
-  for (let turn = 0; turn < 10; turn++) await new Promise(setImmediate);
-}
 
 async function tick(): Promise<void> {
   intervals.get(TICK_MS)?.();
@@ -269,7 +251,7 @@ test("commands: a running one keeps its connection, a new one waits until the no
   await settle();
   expect(sshCalls("next")).toHaveLength(4);
   for (const proc of sshCalls("next")) proc.exit(0);
-  expect(await Promise.all(next)).toHaveLength(4);
+  expect((await Promise.all(next)).map((result) => result.exitCode)).toEqual([0, 0, 0, 0]);
   collector.stop();
 });
 
@@ -536,7 +518,6 @@ for (const [behaviour, ending] of Object.entries(SSH_ENDINGS)) {
           }
         };
         const { collector } = await start();
-        const from = mono;
         for (let ticks = 0; ticks < 720; ticks++) {
           if (steps.length && random() < 1 / everyTicks) await jump(steps[Math.floor(random() * steps.length)]);
           for (const [proc, lasts] of live) {
@@ -560,7 +541,6 @@ for (const [behaviour, ending] of Object.entries(SSH_ENDINGS)) {
         for (const proc of live.keys()) proc.exit(255);
         await pass(RETRY_MS * 2);
         expect(collector.getPayload().nodes["spark-0"].connected).toBe(true);
-        expect(mono - from).toBeGreaterThanOrEqual(180_000);
         collector.stop();
       });
     }

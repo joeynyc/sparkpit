@@ -199,8 +199,13 @@ export default function OpsTerminalView({ nodes, visible, requestedNodeId }: Ops
   const [execError, setExecError] = useState<string | null>(null);
   const [syncInput, setSyncInput] = useState("");
   const [sockets, setSockets] = useState<Partial<Record<NodeId, WebSocket>>>({});
+  // Changing the socket callback would reconnect every pane, including retained shells.
+  const broadcastIds = useRef(panes.recipients);
+  useEffect(() => {
+    broadcastIds.current = panes.recipients;
+  }, [panes.recipients]);
   const onSocketChange = useCallback((id: NodeId, socket: WebSocket | undefined) => {
-    if (!socket) setSyncInput("");
+    if (!socket && broadcastIds.current.includes(id)) setSyncInput("");
     setSockets((prev) => prev[id] === socket ? prev : { ...prev, [id]: socket });
   }, []);
 

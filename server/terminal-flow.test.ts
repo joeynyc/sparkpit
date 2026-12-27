@@ -6,9 +6,11 @@ const KB = 1024;
 
 /** A flow whose browser has parsed nothing yet. */
 function collect() {
-  const frames: string[] = [];
-  const flow = new TerminalFlow((text) => frames.push(text));
-  return { flow, text: () => frames.join("") };
+  let received = "";
+  const flow = new TerminalFlow((text) => {
+    received += text;
+  });
+  return { flow, text: () => received };
 }
 
 type Size = [cols: number, rows: number];
@@ -55,10 +57,10 @@ function stalledTab(chunks: string[]): [string, string] {
   return [first, text().slice(first.length)];
 }
 
-/** Compares a tab that kept up with one that stalled. A resize comes just before the stalled one catches up. */
-async function compare(chunks: string[], resize?: Size) {
-  const fast = await screenAfter([chunks.join(""), ""], resize);
-  const slow = await screenAfter(stalledTab(chunks), resize);
+/** Compares a tab that kept up with one that stalled. */
+async function compare(chunks: string[]) {
+  const fast = await screenAfter([chunks.join("")]);
+  const slow = await screenAfter(stalledTab(chunks));
   return { fast, slow };
 }
 
@@ -115,7 +117,7 @@ test("after a flood, a slow tab ends up with the same screen and scrollback as a
 
 test("a note shows where output was skipped if that can still be seen", async () => {
   const progress = Array.from({ length: 60_000 }, (_, i) => `\r downloading ${i} of 60000 `).join("");
-  const { slow } = await compare(cut(`${FULL_WINDOW}\r\nERROR: important\r\n${progress}\r\n$ `));
+  const slow = await screenAfter(stalledTab(cut(`${FULL_WINDOW}\r\nERROR: important\r\n${progress}\r\n$ `)));
   const seen = slow.rows.filter((row) => row && !/^x+$/.test(row));
   expect(seen).toEqual(["[Some output skipped]", " downloading 59999 of 60000 ", "$ "]);
 });
@@ -137,6 +139,7 @@ const SWITCHES: Record<string, string> = {
   "a full-screen program that exits": "\x1b[?1049h\x1b[?1h\x1b=editor\x1b[?1l\x1b>\x1b[?1049l",
   "a scroll region left behind on exit": "\x1b[?1049h\x1b[5;20rX\x1b[?1049l\x1b[r",
   "a full reset": "\x1b[?2004h\x1b[31mred\x1bc\x1b[?1h",
+  "a full reset followed by an explicit cursor hide": "\x1bc\x1b[?25l",
   "a soft reset": "\x1b[?1000h\x1b[?25l\x1b[?1h\x1b[4h\x1b[5;20r\x1b[!p",
 };
 for (const [what, sequences] of Object.entries(SWITCHES)) {
@@ -162,7 +165,7 @@ const LEFT_ON: Record<string, string> = {
 for (const [what, sequences] of Object.entries(LEFT_ON)) {
   test(`a stalled tab goes back to normal: ${what}`, async () => {
     for (const chunks of [cut(FULL_WINDOW + sequences + FLOOD), cut(sequences + FULL_WINDOW + FLOOD)]) {
-      const { slow } = await compare(chunks);
+      const slow = await screenAfter(stalledTab(chunks));
       expect(slow.state).toMatchObject({ screen: "normal", region: NORMAL_REGION });
       expect(slow.state.modes).toMatchObject({ insertMode: false, originMode: false });
       expect(slow.next).toEqual(PLAIN_TEXT);
@@ -172,7 +175,7 @@ for (const [what, sequences] of Object.entries(LEFT_ON)) {
 
 test("a pane that grew while its tab was behind uses all its rows", async () => {
   for (const sequences of ["\x1b[?1049h\x1b[5;20r\x1b[1;40r\x1b[?1049l", "\x1b[?1049h\x1b[1;39r"]) {
-    const { slow } = await compare(cut(FULL_WINDOW + sequences + FLOOD), [100, 60]);
+    const slow = await screenAfter(stalledTab(cut(FULL_WINDOW + sequences + FLOOD)), [100, 60]);
     expect(slow.state.region).toEqual([0, 59]);
   }
 });
@@ -195,10 +198,19 @@ test("sequences split between the last chunk sent and the first dropped one take
 test("an inline image larger than all that is kept is not shown as text", async () => {
   const image = `\x1b]1337;File=inline=1:${"QUJD".repeat(500_000)}\x07`;
   for (const after of ["", "done\r\n$ "]) {
-    const { slow } = await compare(cut(FULL_WINDOW + image + after));
+    const slow = await screenAfter(stalledTab(cut(FULL_WINDOW + image + after)));
     const text = slow.rows.join("\n");
     expect(text).not.toContain("QUJD");
-    expect(text).toContain(after.slice(0, 4));
+    if (after) expect(text).toContain("done\n$ ");
+  }
+});
+
+test("C1 ST ends a dropped title or control string before the next prompt", () => {
+  const payload = "QUJD".repeat(500_000);
+  for (const start of ["\x1b]0;", "\x1bPq"]) {
+    const [, rest] = stalledTab([...cut(FULL_WINDOW + start + payload), "\u009cdone\r\n", "$ "]);
+    expect(rest).not.toContain("QUJD");
+    expect(rest).toContain("done\r\n$ ");
   }
 });
 
@@ -223,15 +235,18 @@ test("random sequences leave a stalled tab in the state of a fast one", async ()
   for (let round = 0; round < 40; round++) {
     const mix = (length: number) => Array.from({ length }, sequence).join("");
     // Ends whatever sequence is open and any scroll region: only the kept part may set state after that.
-    const chunks = cut(`${mix(random(20))}\x18${FULL_WINDOW}${mix(1 + random(60))}\x18\x1b[r${FLOOD}`, 4096 + random(9000));
-    const { fast, slow } = await compare(chunks);
-    // xterm.js keeps a hidden cursor hidden after a full reset. The stalled tab may show it.
-    if (!slow.state.cursorHidden && chunks.join("").includes("\x1bc")) fast.state.cursorHidden = false;
+    const before = `${mix(random(20))}\x18${FULL_WINDOW}`;
+    const dropped = mix(1 + random(60));
+    const after = `\x18\x1b[r${FLOOD}`;
+    const chunks = cut(before + dropped + after, 4096 + random(9000));
+    // Only dropped resets restore the cursor, unlike xterm.js. Later cursor changes still win.
+    const fast = await screenAfter([before + dropped.replaceAll("\x1bc", "\x1bc\x1b[?25h") + after]);
+    const slow = await screenAfter(stalledTab(chunks));
     expect({ round, ...slow.state }).toEqual({ round, ...fast.state });
   }
 }, 60_000);
 
-test("a flood of mode changes needs no more memory or time than plain text", () => {
+test("after a flood of mode changes, finishing emits fewer than 1100K characters", () => {
   const { flow, text } = collect();
   let mode = 0;
   for (let i = 0; i < 400; i++) flow.output(Array.from({ length: 1200 }, () => `\x1b[?${mode++}h`).join(""));

@@ -121,12 +121,7 @@ export interface NodeTelemetry {
   stale?: Partial<Record<AgentSource, number | null>>;
 }
 
-export interface NodeSnapshot extends NodeTelemetry {
-  id: NodeId;
-  sshHost: string;
-  label: string;
-  role: string;
-  accent: string;
+export interface NodeSnapshot extends NodeTelemetry, NodeConfig {
   connected: boolean;
   error: string | null;
   /** ICMP round trip from the control host to the node's LAN address. */
@@ -201,12 +196,9 @@ export type SlowNodeField = "containers" | "topProcesses" | "ports";
 export type NodeUpdate = Omit<NodeSnapshot, SlowNodeField> & Partial<Pick<NodeSnapshot, SlowNodeField>>;
 
 /** A periodic update: current state plus history points added since the last tick. */
-export interface FleetTick {
+export interface FleetTick extends Pick<FleetStatePayload, "probes" | "localHost" | "alerts"> {
   nodes: Partial<Record<NodeId, NodeUpdate>>;
   points: Record<NodeId, HistoryPoint[]>;
-  probes: FabricProbeResult[];
-  localHost: LocalHostSnapshot;
-  alerts: AlertItem[];
 }
 
 /** Telemetry WebSocket protocol: one `init` on connect, then ticks when collector state changes. */

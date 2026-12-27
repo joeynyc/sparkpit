@@ -237,8 +237,7 @@ export class FleetCollector {
    */
   flush(): void {
     this.checkForSleep();
-    const hasPoints = Object.values(this.pendingPoints).some((points) => points.length > 0);
-    if (!hasPoints && this.dirtyNodes.size === 0 && !this.localHostChanged && !this.probesChanged) return;
+    if (this.dirtyNodes.size === 0 && !this.localHostChanged && !this.probesChanged) return;
 
     const nodes: Partial<Record<NodeId, NodeUpdate>> = {};
     for (const id of this.dirtyNodes) {

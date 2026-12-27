@@ -1,8 +1,6 @@
 /** Drives the collector with a stand-in for Bun.spawn: no ssh, ping or other process is ever started. */
 import { afterAll, beforeEach, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
+import { FleetCollector, settle } from "./collector-fixture";
 
 const PING_TIMER_MS = 8000;
 const LAN = [{ name: "lan0", role: "lan", ip: "10.0.0.11", rxBps: 0, txBps: 0 }];
@@ -42,21 +40,10 @@ const setIntervalSpy = spyOn(globalThis, "setInterval").mockImplementation(((run
   intervals.set(ms, run);
 }) as unknown as typeof setInterval);
 
-const configDir = mkdtempSync(path.join(tmpdir(), "sparkpit-ping-"));
-const config = path.join(configDir, "fleet.json");
-writeFileSync(config, JSON.stringify({ nodes: { "spark-0": { sshHost: "demo-spark-1" } } }));
-const previousConfig = process.env.SPARKPIT_CONFIG;
-// Read while the collector loads, so the import has to follow it.
-process.env.SPARKPIT_CONFIG = config;
-const { FleetCollector } = await import("./collector");
-if (previousConfig === undefined) delete process.env.SPARKPIT_CONFIG;
-else process.env.SPARKPIT_CONFIG = previousConfig;
-
 afterAll(() => {
   spawn.mockRestore();
   sleep.mockRestore();
   setIntervalSpy.mockRestore();
-  rmSync(configDir, { recursive: true, force: true });
 });
 beforeEach(() => {
   spawned.length = 0;
@@ -65,10 +52,6 @@ beforeEach(() => {
 const pings = () => spawned.filter((proc) => proc.cmd[0] === "ping");
 const streams = () => spawned.filter((proc) => proc.cmd[0] === "ssh");
 const firePingTimer = () => intervals.get(PING_TIMER_MS)?.();
-/** Lets everything already delivered to the collector run to its end. */
-async function settle(): Promise<void> {
-  for (let turn = 0; turn < 10; turn++) await new Promise(setImmediate);
-}
 
 const sample = (interfaces: unknown[]) =>
   `${JSON.stringify({

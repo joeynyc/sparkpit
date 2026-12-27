@@ -19,18 +19,31 @@ function percentile(sorted: number[], quantile: number): number {
 
 async function waitForFleet(): Promise<void> {
   const deadline = Date.now() + READY_TIMEOUT_MS;
+  const signal = AbortSignal.timeout(READY_TIMEOUT_MS);
   while (Date.now() < deadline) {
     try {
-      const res = await fetch(`${BASE_URL}/api/state`, { headers });
+      const res = await fetch(`${BASE_URL}/api/state`, { headers, signal });
       if (res.ok) {
         const state = (await res.json()) as FleetStatePayload;
+        if (!state?.nodes || typeof state.nodes !== "object" || Array.isArray(state.nodes)) {
+          throw new Error("Invalid /api/state: expected a node map");
+        }
         const nodes = Object.values(state.nodes);
+        if (nodes.some((node) => typeof node?.connected !== "boolean")) {
+          throw new Error("Invalid /api/state: expected boolean node connectivity");
+        }
         if (nodes.length === 8 && nodes.every((node) => node.connected)) return;
+      } else {
+        await res.body?.cancel();
+        if (![502, 503, 504].includes(res.status)) throw new Error(`/api/state returned HTTP ${res.status}`);
       }
-    } catch {
-      // The demo server may still be starting.
+    } catch (error) {
+      if (signal.aborted) break;
+      // The demo server may not be listening yet.
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ECONNREFUSED" && code !== "ConnectionRefused" && code !== "ECONNRESET") throw error;
     }
-    await Bun.sleep(250);
+    await Bun.sleep(Math.min(250, Math.max(0, deadline - Date.now())));
   }
   throw new Error("Timed out waiting for all eight simulated Sparks");
 }
@@ -49,39 +62,35 @@ async function main(): Promise<void> {
   let nonemptyNodeFrames = 0;
   let tickBytes = 0;
   let initFrameBytes = 0;
-  let measuring = false;
-
-  const initialized = new Promise<void>((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error("Timed out waiting for WebSocket init")), 10_000);
-    socket.onerror = () => {
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  let timeout = setTimeout(() => reject(new Error("Timed out waiting for WebSocket init")), 10_000);
+  socket.onerror = () => reject(new Error("WebSocket connection failed"));
+  socket.onclose = (event) => reject(new Error(`WebSocket closed early (code ${event.code})`));
+  socket.onmessage = (event) => {
+    const raw = String(event.data);
+    const frame = JSON.parse(raw) as ServerMessage;
+    if (frame.type === "init" && !initFrameBytes) {
       clearTimeout(timeout);
-      reject(new Error("WebSocket connection failed"));
-    };
-    socket.onmessage = (event) => {
-      const raw = String(event.data);
-      const frame = JSON.parse(raw) as ServerMessage;
-      if (frame.type === "init") {
-        clearTimeout(timeout);
-        initFrameBytes = Buffer.byteLength(raw);
-        resolve();
-        return;
-      }
-      if (!measuring || frame.type !== "tick") return;
-      tickFrames++;
-      tickBytes += Buffer.byteLength(raw);
-      for (const points of Object.values(frame.payload.points)) {
-        if (points.length > 0) nonemptyNodeFrames++;
-        for (const point of points) ages.push(Date.now() - point.ts);
-      }
-    };
-  });
+      initFrameBytes = Buffer.byteLength(raw);
+      timeout = setTimeout(resolve, MEASURE_MS);
+      return;
+    }
+    if (!initFrameBytes || frame.type !== "tick") return;
+    tickFrames++;
+    tickBytes += Buffer.byteLength(raw);
+    for (const points of Object.values(frame.payload.points)) {
+      if (points.length > 0) nonemptyNodeFrames++;
+      for (const point of points) ages.push(Date.now() - point.ts);
+    }
+  };
 
   try {
-    await initialized;
-    measuring = true;
-    await Bun.sleep(MEASURE_MS);
+    await promise;
   } finally {
-    measuring = false;
+    clearTimeout(timeout);
+    socket.onmessage = null;
+    socket.onclose = null;
+    socket.onerror = null;
     socket.close();
   }
 
@@ -92,6 +101,7 @@ async function main(): Promise<void> {
       workload: {
         nodes: 8,
         fakeIntervalMs: Number(process.env.FAKE_INTERVAL_MS || 1000),
+        fakeIntervalMsSource: "requested by benchmark environment, not measured on simulator",
         warmupMs: WARMUP_MS,
         measureMs: MEASURE_MS,
       },

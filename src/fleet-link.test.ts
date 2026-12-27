@@ -122,10 +122,14 @@ test("checks slow down in a long outage, and further while the tab is hidden", a
   goLive();
   sockets[0].onclose?.();
   await pass(61_000);
-  expect(await checksDuring(60_000)).toBeLessThanOrEqual(60);
+  const visible = await checksDuring(60_000);
+  expect(visible).toBeGreaterThan(0);
+  expect(visible).toBeLessThanOrEqual(60);
   await setHidden(true);
   await pass(2000);
-  expect(await checksDuring(60_000)).toBeLessThanOrEqual(6);
+  const hidden = await checksDuring(60_000);
+  expect(hidden).toBeGreaterThan(0);
+  expect(hidden).toBeLessThanOrEqual(6);
   const before = checks;
   await setHidden(false);
   expect(checks).toBe(before + 1);
@@ -137,7 +141,9 @@ test("setting the system clock back does not bring the quick pace back", async (
   await pass(61_000);
   const clock = spyOn(Date, "now").mockReturnValue(0);
   try {
-    expect(await checksDuring(10_000)).toBeLessThanOrEqual(10);
+    const retries = await checksDuring(10_000);
+    expect(retries).toBeGreaterThan(0);
+    expect(retries).toBeLessThanOrEqual(10);
   } finally {
     clock.mockRestore();
   }

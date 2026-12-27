@@ -17,7 +17,7 @@ import path from "node:path";
 
 // Like Vite: a failing build leaves dist alone, a successful one empties it first.
 const FAKE_VITE = `#!/bin/sh
-echo run >> builds.log
+echo "$@" >> builds.log
 [ "$FAKE_VITE" = fail ] && exit 1
 rm -rf dist && mkdir -p dist/assets
 cat src/*.ts > dist/assets/app.js
@@ -76,10 +76,18 @@ test("a plain build always runs, and the next start reuses it", () => {
   expect(start()).toEqual(SKIPPED);
 });
 
-test("a build with extra Vite arguments is not reused", () => {
-  build(["--minify", "false"]);
-  expect(start()).toEqual(BUILT);
-});
+for (const args of [
+  ["--minify", "false"],
+  ["--if-changed", "--minify", "false"],
+  ["--minify", "false", "--if-changed"],
+]) {
+  test(`build ${args.join(" ")} bypasses the default cache in both directions`, () => {
+    expect(start()).toEqual(BUILT);
+    expect(build(args)).toEqual(BUILT);
+    expect(readFileSync(file("builds.log"), "utf8")).toBe("build --minify false\n");
+    expect(start()).toEqual(BUILT);
+  });
+}
 
 const changes: [string, () => void][] = [
   ["an edited source file", () => write("src/a.ts", "A")],

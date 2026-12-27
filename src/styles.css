@@ -1144,11 +1144,6 @@ body,
   grid-column: 1 / -1;
 }
 
-/* Beside skipped content, Chromium runs the whole page for every frame of an animation. */
-:root:has(.data-table.long) .pulse-dot {
-  animation: none;
-}
-
 .btn-row {
   display: flex;
   flex-wrap: wrap;

@@ -26,37 +26,15 @@ async function deflated(texts: string[]): Promise<Buffer[]> {
 
 const samples = () => deflated(SAMPLES.map((sample) => `${sample}\n`));
 
-/** Delivers one chunk per read, then ends or, like a node that has gone quiet, stays open. */
-function streamOf(chunks: Iterable<Uint8Array>, then: "ends" | "stays open" = "ends") {
-  const source = chunks[Symbol.iterator]();
-  const state = { cancelled: false };
-  const stream = new ReadableStream<Uint8Array>({
-    pull(controller) {
-      const next = source.next();
-      if (!next.done) controller.enqueue(next.value);
-      else if (then === "ends") controller.close();
-      else return new Promise(() => {});
-    },
-    cancel() {
-      state.cancelled = true;
-    },
-  });
-  return { stream, state };
-}
+const markerLines = ["", "\0deflate"];
 
-function linesOf(input: AgentLines, chunk: Uint8Array): string[] {
+function read(chunks: Iterable<Uint8Array>, input = new AgentLines()): { lines: string[]; error?: string } {
   const lines: string[] = [];
-  input.add(chunk);
-  for (let line = input.next(); line !== null; line = input.next()) lines.push(line);
-  return lines;
-}
-
-/** The JSON lines read, and the error that ended reading, if any. */
-async function read(stream: ReadableStream<Uint8Array>): Promise<{ lines: string[]; error?: string }> {
-  const lines: string[] = [];
-  const input = new AgentLines();
   try {
-    for await (const chunk of stream) lines.push(...linesOf(input, chunk).filter((line) => line.startsWith("{")));
+    for (const chunk of chunks) {
+      input.add(chunk);
+      for (let line = input.next(); line !== null; line = input.next()) lines.push(line);
+    }
   } catch (err) {
     return { lines, error: (err as Error).message };
   }
@@ -66,81 +44,77 @@ async function read(stream: ReadableStream<Uint8Array>): Promise<{ lines: string
 describe("AgentLines", () => {
   test("delivers each sample when it arrives, without waiting for more data", async () => {
     const input = new AgentLines();
-    expect(linesOf(input, MARKER)).toEqual(["", "\0deflate"]);
-    for (const [i, block] of (await samples()).entries()) expect(linesOf(input, block)).toEqual([SAMPLES[i]]);
+    expect(read([MARKER], input)).toEqual({ lines: markerLines });
+    for (const [i, block] of (await samples()).entries()) expect(read([block], input)).toEqual({ lines: [SAMPLES[i]] });
   });
 
-  test("skips a banner, even one with odd bytes and no final newline", async () => {
+  test("recognizes the marker after a banner with odd bytes and no final newline", async () => {
     const banner = Buffer.concat([
       Buffer.from("Welcome\r\n\0defl\0\0deflate \x1b[1m{not json\n"),
       Buffer.from([0xff, 0xc3, 0x00, 0x78, 0x9c, 0xe2, 0x82]),
     ]);
-    const { stream } = streamOf([Buffer.concat([banner, MARKER, ...(await samples())])]);
-    expect(await read(stream)).toEqual({ lines: SAMPLES });
+    const bytes = Buffer.concat([banner, MARKER, ...(await samples())]);
+    expect(read([bytes])).toEqual({ lines: [...banner.toString().split("\n"), "\0deflate", ...SAMPLES] });
   });
 
   test("reads a stream that arrives byte by byte", async () => {
     const bytes = Buffer.concat([Buffer.from("banner\0"), MARKER, ...(await samples())]);
-    const { stream } = streamOf([...bytes].map((byte) => Uint8Array.of(byte)));
-    expect(await read(stream)).toEqual({ lines: SAMPLES });
+    expect(read([...bytes].map((byte) => Uint8Array.of(byte)))).toEqual({ lines: ["banner\0", "\0deflate", ...SAMPLES] });
   });
 
-  test("reads plain lines when there is no marker", async () => {
-    const { stream } = streamOf([Buffer.from(`banner\n${SAMPLES[0]}\n${SAMPLES[1].slice(0, 9)}`), Buffer.from(`${SAMPLES[1].slice(9)}\n`)]);
-    expect(await read(stream)).toEqual({ lines: SAMPLES.slice(0, 2) });
+  test("reads plain lines when there is no marker", () => {
+    const chunks = [Buffer.from(`banner\n${SAMPLES[0]}\n${SAMPLES[1].slice(0, 9)}`), Buffer.from(`${SAMPLES[1].slice(9)}\n`)];
+    expect(read(chunks)).toEqual({ lines: ["banner", SAMPLES[0], SAMPLES[1]] });
   });
 
   test("drops the sample a lost connection cut short, without an error", async () => {
     const blocks = await samples();
-    const { stream } = streamOf([MARKER, ...blocks.slice(0, 3), blocks[3].subarray(0, blocks[3].length / 2)]);
-    expect(await read(stream)).toEqual({ lines: SAMPLES.slice(0, 3) });
+    const partial = blocks[3].subarray(0, blocks[3].length / 2);
+    expect(read([MARKER, ...blocks.slice(0, 3), partial])).toEqual({ lines: [...markerLines, ...SAMPLES.slice(0, 3)] });
   });
 
-  test("reports garbage at once, also when the node then goes quiet", async () => {
-    const blocks = await samples();
-    const { stream, state } = streamOf([MARKER, ...blocks.slice(0, 3), Buffer.from("oops\n")], "stays open");
-    expect(await read(stream)).toEqual({ lines: SAMPLES.slice(0, 3), error: expect.any(String) });
-    expect(state.cancelled).toBe(true);
+  test("reports garbage immediately after delivering earlier samples in the same chunk", async () => {
+    const bytes = Buffer.concat([MARKER, ...(await samples()).slice(0, 3), Buffer.from("oops")]);
+    expect(read([bytes])).toEqual({ lines: [...markerLines, ...SAMPLES.slice(0, 3)], error: "not a compressed line" });
   });
 
-  test("reports a compressed stream that ends while the connection stays open", async () => {
-    const [block] = await samples();
-    const lastBlock = Buffer.from([0x03, 0x00]); // empty and final
-    const { stream } = streamOf([MARKER, block, lastBlock, Buffer.alloc(4)], "stays open");
-    expect(await read(stream)).toEqual({ lines: SAMPLES.slice(0, 1), error: expect.any(String) });
+  test("rejects a complete frame with a damaged sync flush", async () => {
+    const [block, damaged] = await samples();
+    damaged[damaged.length - 1] = 0;
+    expect(read([MARKER, block, damaged])).toEqual({ lines: [...markerLines, SAMPLES[0]], error: "a damaged compressed line" });
   });
 
   test("keeps lines larger than the zlib window and characters split between chunks intact", async () => {
     // An odd offset puts 3-byte characters across every power-of-two chunk boundary.
     const large = `{${"日本語€".repeat(50_000)}`;
-    const { stream } = streamOf([MARKER, ...(await deflated([`${large}\n`, `${SAMPLES[0]}\n`, `${large}\n`]))]);
-    const { lines, error } = await read(stream);
-    expect(error).toBeUndefined();
-    expect(lines.map((line) => line === large)).toEqual([true, false, true]);
-    expect(lines[1]).toBe(SAMPLES[0]);
+    const blocks = await deflated([`${large}\n`, `${SAMPLES[0]}\n`, `${large}\n`]);
+    expect(read([MARKER, ...blocks])).toEqual({ lines: [...markerLines, large, SAMPLES[0], large] });
   });
 
   test("stops at the line limit instead of inflating or buffering without end", async () => {
     const [bomb] = await deflated(["a".repeat(4 * MAX_LINE_CHARS)]);
-    let sent = 0;
-    function* endless() {
-      for (; ; sent++) yield Buffer.alloc(65536, "a");
-    }
-    for (const chunks of [[MARKER, bomb], endless()]) {
-      const { stream, state } = streamOf(chunks, "stays open");
-      expect(await read(stream)).toEqual({ lines: [], error: expect.stringContaining("longer than") });
-      expect(state.cancelled).toBe(true);
-    }
-    expect(sent * 65536).toBeLessThan(2 * MAX_LINE_CHARS);
+    expect(read([MARKER, bomb])).toEqual({ lines: markerLines, error: expect.stringContaining("longer than") });
+    const chunk = Buffer.alloc(65536, "a");
+    const chunks = Array(MAX_LINE_CHARS / chunk.length + 1).fill(chunk);
+    expect(read(chunks)).toEqual({ lines: [], error: expect.stringContaining("longer than") });
+  });
+
+  test("limits each plain line, not the whole chunk, including lines split before the newline", () => {
+    const limit = "a".repeat(MAX_LINE_CHARS);
+    expect(read([Buffer.from(`${limit}\nok\n`)])).toEqual({ lines: [limit, "ok"] });
+    const error = expect.stringContaining("longer than");
+    expect(read([Buffer.from(limit), Buffer.from("a\n")])).toEqual({ lines: [], error });
+    expect(read([Buffer.from(`ok\n${limit}a\nafter\n`)])).toEqual({ lines: ["ok"], error });
+    expect(read([Buffer.from(`ok\n${limit}a`)])).toEqual({ lines: ["ok"], error });
   });
 
   test("reads an hour of samples that arrive at once", async () => {
     const sample = `{"containers":"${"service running ".repeat(1300)}"}`;
     const blocks = await deflated(Array(3600).fill(`${sample}\n`));
-    const { lines, error } = await read(streamOf([Buffer.concat([MARKER, ...blocks])]).stream);
+    const { lines, error } = read([Buffer.concat([MARKER, ...blocks])]);
     expect(error).toBeUndefined();
-    expect(lines.length).toBe(3600);
-    expect(lines.every((line) => line === sample)).toBe(true);
+    expect(lines.length).toBe(markerLines.length + 3600);
+    expect(lines.every((line, i) => line === (markerLines[i] ?? sample))).toBe(true);
   });
 
   test("gives up on far more frames, or far more text in them, than an agent sends", async () => {
@@ -148,7 +122,7 @@ describe("AgentLines", () => {
     const [long] = await deflated([`${"a".repeat(MAX_LINE_CHARS / 2)}\n`]);
     for (const [frame, count] of [[tiny, 100_000], [long, 1000]] as const) {
       const input = new AgentLines();
-      linesOf(input, MARKER);
+      expect(read([MARKER], input)).toEqual({ lines: markerLines });
       input.add(Buffer.concat(Array(count).fill(frame)));
       let lines = 0;
       expect(() => {
@@ -194,18 +168,19 @@ agent["main"]()
     expectSamples(run("with-zlib").toString().trimEnd().split("\n"));
   });
 
-  test("is one compressed stream when the server asks for it", async () => {
+  test("is one compressed stream when the server asks for it", () => {
     const output = run("with-zlib", "deflate");
     expect(output.subarray(0, MARKER.length)).toEqual(MARKER);
     expect(output.includes("containers")).toBe(false);
-    const { lines, error } = await read(streamOf([output]).stream);
+    const { lines, error } = read([output]);
     expect(error).toBeUndefined();
-    expectSamples(lines);
+    expectSamples(lines.slice(markerLines.length));
   });
 
-  test("falls back to plain lines when Python has no zlib", async () => {
+  test("falls back to plain lines when Python has no zlib", () => {
     const output = run("without-zlib", "deflate");
-    expectSamples(output.toString().trimEnd().split("\n"));
-    expectSamples((await read(streamOf([output]).stream)).lines);
+    const lines = output.toString().trimEnd().split("\n");
+    expectSamples(lines);
+    expect(read([output])).toEqual({ lines });
   });
 });

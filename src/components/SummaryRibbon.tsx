@@ -48,11 +48,33 @@ export function SummaryRibbon({ online, links, coverage, runningContainers }: Su
   /** The same note, for a line that already says something else. */
   const partial = (nodes: NodeSnapshot[]) => (nodes.length === online.length ? "" : ` · ${covering(nodes)}`);
   const gpuProcesses = sum((n) => n.gpu.processes.length, gpuNodes);
-  const activeLinks = links.filter((link) => link.state === "ACTIVE");
-  // An end with no peer in the fleet can never be active, so it is reported apart from the ratio.
-  const unpairedEnds = links.filter((link) => link.state === "UNPAIRED").length;
-  const fabricFlowBps = links.reduce((total, link) => total + link.flowBps, 0);
-  const activeMbps = activeLinks.reduce((total, link) => total + link.speedMbps, 0);
+  let activeLinks = 0;
+  let activeMbps = 0;
+  let unpairedEnds = 0;
+  let fabricFlowBps = 0;
+  for (const link of links) {
+    fabricFlowBps += link.flowBps;
+    if (link.state === "ACTIVE") {
+      activeLinks++;
+      activeMbps += link.speedMbps;
+    } else if (link.state === "UNPAIRED") unpairedEnds++;
+  }
+  // Until every connected node reports its interfaces, a missing peer may just be unread.
+  const networkComplete = hasData && networkNodes.length === online.length;
+  const pairedLinks = links.length - unpairedEnds;
+  let fabricTag = activeLinks ? formatGbe(activeMbps) : undefined;
+  let fabricSub = covering(networkNodes);
+  if (networkComplete) {
+    if (pairedLinks) {
+      fabricTag ??= "INACTIVE";
+      fabricSub = `${activeLinks}/${pairedLinks} LINKS ACTIVE${unpairedEnds ? ` · ${unpairedEnds} UNPAIRED` : ""}`;
+    } else if (unpairedEnds) {
+      fabricTag = "NO PAIRS";
+      fabricSub = `${unpairedEnds} UNPAIRED`;
+    } else {
+      fabricTag = "NO LINKS";
+    }
+  }
   const worstDiskPct = Math.max(0, ...online.map((n) => n.disk.usedPct));
 
   return (
@@ -80,12 +102,9 @@ export function SummaryRibbon({ online, links, coverage, runningContainers }: Su
       <Kpi
         accent="var(--teal)"
         label="FABRIC FLOW"
-        tag={activeLinks.length ? formatGbe(activeMbps) : networkNodes.length === online.length && "NO LINKS"}
+        tag={fabricTag}
         value={networkNodes.length ? formatBps(fabricFlowBps) : "No data"}
-        // A link's peer may only be unread, so the link counts wait for every node.
-        sub={hasData && networkNodes.length === online.length
-          ? `${activeLinks.length}/${links.length - unpairedEnds} LINKS ACTIVE${unpairedEnds ? ` · ${unpairedEnds} UNPAIRED` : ""}`
-          : covering(networkNodes)}
+        sub={fabricSub}
       />
       <Kpi
         accent="#a78bfa"

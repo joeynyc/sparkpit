@@ -1,5 +1,5 @@
-import { afterEach, expect, jest, spyOn, test } from "bun:test";
-import { EXEC_STREAM_TYPE, type ExecResult, type StorageReport } from "../shared/types";
+import { afterEach, beforeEach, expect, jest, type Mock, spyOn, test } from "bun:test";
+import { EXEC_STREAM_TYPE, type ExecResult } from "../shared/types";
 import { execOnNodes, RefusedError, scanStorage } from "./api";
 
 const result = (nodeId: string, stdout = "ok\n"): ExecResult => ({
@@ -13,25 +13,29 @@ const result = (nodeId: string, stdout = "ok\n"): ExecResult => ({
   timedOut: false,
 });
 
-let restoreFetch: (() => void) | undefined;
+const realFetch = globalThis.fetch;
+let fetchSpy: Mock<typeof fetch>;
 
-afterEach(() => restoreFetch?.());
+beforeEach(() => {
+  fetchSpy = spyOn(globalThis, "fetch");
+});
+afterEach(() => {
+  fetchSpy.mockRestore();
+});
 
-function serverAnswers(res: Response): void {
-  const spy = spyOn(globalThis, "fetch").mockResolvedValue(res);
-  restoreFetch = () => spy.mockRestore();
-}
-
-/** Collects the batches; `error` is what ended them early, if anything did. */
-async function run(): Promise<{ batches: ExecResult[][]; error?: unknown }> {
-  const batches: ExecResult[][] = [];
+/** Keep everything yielded before a stream failed. */
+async function collect<T>(stream: AsyncIterable<T>): Promise<{ values: T[]; error?: unknown }> {
+  const values: T[] = [];
   try {
-    for await (const batch of execOnNodes(["a", "b"], "hostname")) batches.push(batch);
+    for await (const value of stream) values.push(value);
   } catch (error) {
-    return { batches, error };
+    return { values, error };
   }
-  return { batches };
+  return { values };
 }
+
+const run = () => collect(execOnNodes(["a", "b"], "hostname"));
+const scan = () => collect(scanStorage("a", new AbortController()));
 
 const streamed = (chunks: Uint8Array[], failure?: Error) =>
   new Response(
@@ -55,8 +59,8 @@ test("results survive any chunk boundary, including inside a character", async (
   for (const size of [1, 7, bytes.length]) {
     const chunks: Uint8Array[] = [];
     for (let at = 0; at < bytes.length; at += size) chunks.push(bytes.slice(at, at + size));
-    serverAnswers(streamed(chunks));
-    const { batches, error } = await run();
+    fetchSpy.mockResolvedValue(streamed(chunks));
+    const { values: batches, error } = await run();
     expect(error).toBeUndefined();
     expect(batches.flat()).toEqual(sent);
   }
@@ -64,36 +68,35 @@ test("results survive any chunk boundary, including inside a character", async (
 
 test("a connection lost mid-stream keeps the results that arrived and is not a refusal", async () => {
   const [a, b] = [lines(result("a")), lines(result("b"))];
-  serverAnswers(streamed([a, b.slice(0, 20)], new TypeError("network error")));
-  const { batches, error } = await run();
+  fetchSpy.mockResolvedValue(streamed([a, b.slice(0, 20)], new TypeError("network error")));
+  const { values: batches, error } = await run();
   expect(batches).toEqual([[result("a")]]);
   expect(error).toBeInstanceOf(TypeError);
   expect(error).not.toBeInstanceOf(RefusedError);
 });
 
 test("a server from before streaming answers with one JSON body", async () => {
-  serverAnswers(Response.json({ command: "hostname", results: [result("a"), result("b")] }));
-  expect(await run()).toEqual({ batches: [[result("a"), result("b")]] });
+  fetchSpy.mockResolvedValue(Response.json({ command: "hostname", results: [result("a"), result("b")] }));
+  expect(await run()).toEqual({ values: [[result("a"), result("b")]] });
 });
 
 test("a line that is not a result is skipped without losing the others", async () => {
   const text = (value: string) => new TextEncoder().encode(value);
   const cutLine = lines(result("b")).slice(0, 30);
   // Garbage between good lines in one chunk, then a last line that was never finished.
-  serverAnswers(streamed([lines(result("a")), text('{"nodeId":"b",\nnull\n{}\n[1]\n\n'), lines(result("c")), cutLine]));
-  const { batches, error } = await run();
+  fetchSpy.mockResolvedValue(streamed([lines(result("a")), text('{"nodeId":"b",\nnull\n{}\n[1]\n\n'), lines(result("c")), cutLine]));
+  const { values: batches, error } = await run();
   expect(error).toBeUndefined();
   expect(batches.flat()).toEqual([result("a"), result("c")]);
 });
 
 test("only a status sent before any command starts counts as a refusal", async () => {
   for (const status of [400, 401, 403, 413]) {
-    serverAnswers(Response.json({ error: "command required" }, { status }));
-    const { batches, error } = await run();
+    fetchSpy.mockResolvedValue(Response.json({ error: "command required" }, { status }));
+    const { values: batches, error } = await run();
     expect(batches).toEqual([]);
     expect(error).toBeInstanceOf(RefusedError);
     expect((error as Error).message).toBe("command required");
-    restoreFetch?.();
   }
   // A server from before streaming sent 429 after starting the command on the nodes that were free.
   for (const res of [
@@ -101,12 +104,11 @@ test("only a status sent before any command starts counts as a refusal", async (
     Response.json({ error: "internal error" }, { status: 500 }),
     new Response("Bad gateway", { status: 502 }),
   ]) {
-    serverAnswers(res);
-    const { batches, error } = await run();
+    fetchSpy.mockResolvedValue(res);
+    const { values: batches, error } = await run();
     expect(batches).toEqual([]);
     expect(error).toBeInstanceOf(Error);
     expect(error).not.toBeInstanceOf(RefusedError);
-    restoreFetch?.();
   }
 });
 
@@ -119,10 +121,8 @@ test("a server that goes silent without closing the connection is given up on", 
         headers: { "Content-Type": EXEC_STREAM_TYPE },
       }),
   });
-  const realFetch = globalThis.fetch;
-  const spy = spyOn(globalThis, "fetch").mockImplementation(((url: string, init?: RequestInit) =>
+  fetchSpy.mockImplementation(((url: string, init?: RequestInit) =>
     realFetch(new URL(url, server.url), init)) as typeof fetch);
-  restoreFetch = () => spy.mockRestore();
   jest.useFakeTimers();
   try {
     const stream = execOnNodes(["a", "b"], "hostname");
@@ -130,7 +130,7 @@ test("a server that goes silent without closing the connection is given up on", 
     const waiting = stream.next().then(() => undefined, (err: unknown) => err);
     // As long as a node may take, then past the limit.
     jest.advanceTimersByTime(45_000);
-    expect(await Promise.race([waiting, Promise.resolve("still waiting")])).toBe("still waiting");
+    expect(fetchSpy.mock.calls[0][1]?.signal?.aborted).toBe(false);
     jest.advanceTimersByTime(10_000);
     const error = await waiting;
     expect(error).toBeInstanceOf(Error);
@@ -142,34 +142,22 @@ test("a server that goes silent without closing the connection is given up on", 
   }
 });
 
-async function scan(): Promise<{ reports: StorageReport[]; error?: unknown }> {
-  const reports: StorageReport[] = [];
-  try {
-    for await (const report of scanStorage("a", new AbortController())) reports.push(report);
-  } catch (error) {
-    return { reports, error };
-  }
-  return { reports };
-}
-
 test("a disk scan that is cut off keeps what was found and does not pass for a finished one", async () => {
   const found = new TextEncoder().encode(`${JSON.stringify({ running: true, output: "5G\t/home" })}\n{"output":"9`);
   // A connection can end with an error, or as if all had been said.
   for (const failure of [new TypeError("network error"), undefined]) {
-    serverAnswers(streamed([found], failure));
-    const { reports, error } = await scan();
+    fetchSpy.mockResolvedValue(streamed([found], failure));
+    const { values: reports, error } = await scan();
     expect(reports).toEqual([{ running: true, output: "5G\t/home" }]);
     expect(error).toBeInstanceOf(Error);
-    restoreFetch?.();
   }
 });
 
 test("a disk scan takes a single JSON answer, and the server's reason for refusing", async () => {
-  serverAnswers(Response.json({ output: "9G\t/home", timedOut: false }));
-  expect(await scan()).toEqual({ reports: [{ output: "9G\t/home", timedOut: false }] });
-  restoreFetch?.();
-  serverAnswers(Response.json({ error: "SPARK-01 already has 4 commands running" }, { status: 429 }));
-  const { reports, error } = await scan();
+  fetchSpy.mockResolvedValue(Response.json({ output: "9G\t/home", timedOut: false }));
+  expect(await scan()).toEqual({ values: [{ output: "9G\t/home", timedOut: false }] });
+  fetchSpy.mockResolvedValue(Response.json({ error: "SPARK-01 already has 4 commands running" }, { status: 429 }));
+  const { values: reports, error } = await scan();
   expect(reports).toEqual([]);
   expect((error as Error).message).toContain("already has 4 commands");
 });

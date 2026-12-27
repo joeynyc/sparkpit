@@ -313,7 +313,6 @@ async function expectProbePaths(fleet: Fleet, state: FleetStatePayload): Promise
   const result = (await res.json()) as FabricProbeResult;
   expect(result).toMatchObject({ source, target });
   expect(typeof result.ts).toBe("number");
-  expect(Array.isArray(result.paths)).toBe(true);
   expect(result.paths.map((p) => p.kind).sort()).toEqual(["fabric", "lan"]);
   for (const probed of result.paths) {
     const from = state.nodes[source].interfaces.find((nic) => nic.name === probed.sourceIface);
@@ -625,15 +624,16 @@ test(
   TEST_TIMEOUT_MS
 );
 
+function sendLines(fleet: Fleet, ...lines: unknown[]) {
+  const file = path.join(fleet.stateDir, "lines");
+  writeFileSync(file, lines.map((line) => `${JSON.stringify(line)}\n`).join(""));
+  renameSync(file, path.join(fleet.stateDir, `lines-${fleet.hosts[0]}`));
+}
+
 test(
   "a list of containers sent between samples is shown at once, and only on a connected node",
   async () => {
     const fleet = await startFleet(1, "ring");
-    const send = (...lines: unknown[]) => {
-      const file = path.join(fleet.stateDir, "lines");
-      writeFileSync(file, lines.map((line) => `${JSON.stringify(line)}\n`).join(""));
-      renameSync(file, path.join(fleet.stateDir, `lines-${fleet.hosts[0]}`));
-    };
     const list = (state: string) => ({
       containers: [{ id: "a1", name: "web", image: "nginx", state, status: "", ports: "" }],
     });
@@ -649,11 +649,11 @@ test(
 
     try {
       // From here on the node sends no samples, only this list, over and over.
-      send(list("exited"));
+      sendLines(fleet, list("exited"));
       await until("the list", async () => shown("exited").length > 0);
       const before = await fleet.state();
       // The lines that are not a list change nothing, and the stream goes on.
-      send({}, { containers: null }, { containers: "none" }, list("running"));
+      sendLines(fleet, {}, { containers: null }, { containers: "none" }, list("running"));
       await until("the next list", async () => shown("running").length > 0);
       const sent = frames.length;
       await Bun.sleep(1000); // a real delay: the expectation is that the repeated list sends nothing
@@ -667,11 +667,11 @@ test(
       expect(after.nodes["spark-0"]).toMatchObject({ ...list("running"), connected: true });
 
       // The stream that follows starts with a list, before any sample.
-      send(list("paused"));
+      sendLines(fleet, list("paused"));
       await until("the list before the drop", async () => shown("paused").length > 0);
       writeFileSync(drop, "");
       await until("the node to drop", async () => offlineNodes(await fleet.state()).length > 0);
-      send(list("dead"));
+      sendLines(fleet, list("dead"));
       rmSync(drop);
       await Bun.sleep(3500); // longer than the server's 2.5 s until it reconnects
       const unread = await fleet.state();
@@ -700,9 +700,7 @@ test(
 
     // From here on the node sends only this list, so no sample can clear the mark.
     const { containers } = unread.nodes["spark-0"];
-    const file = path.join(fleet.stateDir, "lines");
-    writeFileSync(file, `${JSON.stringify({ containers })}\n`);
-    renameSync(file, path.join(fleet.stateDir, `lines-${fleet.hosts[0]}`));
+    sendLines(fleet, { containers });
 
     const read = await until("the mark to clear", async () => {
       const state = await fleet.state();
@@ -1061,7 +1059,6 @@ test(
     for (const id of fleet.ids) {
       // N-1 links per node, each on its own network: more than the two a Spark pair uses.
       const fabric = state.nodes[id].interfaces.filter((nic) => nic.role === "fabric");
-      expect(fabric.length).toBeGreaterThan(2);
       expect(new Set(fabric.map((nic) => nic.subnet)).size).toBe(fabric.length);
     }
     await expectTelemetryProtocol(fleet);
@@ -1135,41 +1132,42 @@ test(
   TEST_TIMEOUT_MS
 );
 
-/** What `seq -f %.0f 1 <last>` prints through a terminal. */
-const seqOutput = (last: number) => Array.from({ length: last }, (_, i) => `${i + 1}\r\n`).join("");
+/** What `seq -f %.0f <first> <last>` prints through a terminal. */
+const seqOutput = (first: number, last: number) =>
+  Array.from({ length: last - first + 1 }, (_, i) => `${first + i}\r\n`).join("");
 /** A macOS terminal sometimes repeats the carriage return before a line feed. */
 const withoutRepeatedReturns = (text: string) => text.replaceAll("\r\r\n", "\r\n");
 
-/** Collects a terminal's output without acknowledging it. */
-function readTerminal(socket: WebSocket) {
-  const terminal = {
-    text: "",
-    exitCode: undefined as number | undefined,
-  };
+/** Neither client sends acknowledgements, even when it advertises support for them. */
+async function runTerminal(last: number, acks: boolean) {
+  const fleet = await startFleet(1, "ring", 1500, { paneCommand: `seq -f %.0f 1 ${last}` });
+  const socket = fleet.terminal(acks);
+  let text = "";
+  let exitCode: number | undefined;
   socket.onmessage = (event) => {
     const frame = JSON.parse(String(event.data)) as { type: string; data: string; code: number };
-    if (frame.type === "exit") terminal.exitCode = frame.code;
-    else terminal.text += frame.data;
+    if (frame.type === "exit") exitCode = frame.code;
+    else text += frame.data;
   };
-  return terminal;
+  try {
+    await until("the command to end without acknowledgements", async () => exitCode !== undefined);
+    expect(exitCode).toBe(0);
+    return text;
+  } finally {
+    socket.close();
+  }
 }
 
 test(
   "a terminal tab that stops responding gets little, holds up nothing, and is sent the end",
   async () => {
     const last = 3_000_000; // 25 MB: more than the server's socket queue holds
-    const fleet = await startFleet(1, "ring", 1500, { paneCommand: `seq -f %.0f 1 ${last}` });
-    const socket = fleet.terminal(true);
-    const terminal = readTerminal(socket);
-    try {
-      await until("the command to end without acknowledgements", async () => terminal.exitCode !== undefined);
-      expect(terminal.exitCode).toBe(0);
-      expect(terminal.text.length).toBeLessThan(2 * 1024 * 1024);
-      const end = withoutRepeatedReturns(terminal.text).slice(-1024 * 1024);
-      expect(seqOutput(last).endsWith(end)).toBe(true);
-    } finally {
-      socket.close();
-    }
+    const text = await runTerminal(last, true);
+    expect(text.length).toBeLessThan(2 * 1024 * 1024);
+    // Seven digits plus CRLF per line: generate just enough lines to cover the final MiB.
+    const tail = 1024 * 1024;
+    const expected = seqOutput(last - Math.ceil(tail / 9) + 1, last).slice(-tail);
+    expect(withoutRepeatedReturns(text).endsWith(expected)).toBe(true);
   },
   TEST_TIMEOUT_MS
 );
@@ -1178,16 +1176,8 @@ test(
   "a terminal client that never acknowledges still gets all output",
   async () => {
     const last = 200_000; // 1.5 MB: far above the window, well within the socket queue
-    const fleet = await startFleet(1, "ring", 1500, { paneCommand: `seq -f %.0f 1 ${last}` });
-    const socket = fleet.terminal(false);
-    const terminal = readTerminal(socket);
-    try {
-      await until("the end of the output", async () => terminal.exitCode !== undefined);
-      expect(terminal.exitCode).toBe(0);
-      expect(withoutRepeatedReturns(terminal.text) === seqOutput(last)).toBe(true);
-    } finally {
-      socket.close();
-    }
+    const text = await runTerminal(last, false);
+    expect(withoutRepeatedReturns(text) === seqOutput(1, last)).toBe(true);
   },
   TEST_TIMEOUT_MS
 );

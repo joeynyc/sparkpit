@@ -15,7 +15,10 @@ const OUTPUT = {
   *query-gpu*) [ $mode = idle ] && util=0 || util=87; echo "NVIDIA GB10, 580.95.05, $util, 61, 43.10, 2418, P0" ;;
   *PIDS*) printf '\\n==============NVSMI LOG==============\\n\\nAttached GPUs  : 1\\nGPU 0000000F:01:00.0\\n'
     if [ $mode = idle ]; then printf '    Processes                         : None\\n\\n'
-    else printf '    Processes\\n        Process ID                    : 1\\n            Type                      : C\\n            Name                      : python3\\n            Used GPU Memory           : 1024 MiB\\n\\n'; fi ;;
+    else
+      [ "$mode" = busy ] && memory=2048 || memory=1024
+      printf '    Processes\\n        GPU instance ID               : N/A\\n        Compute instance ID           : N/A\\n        Process ID                    : 1\\n            Type                      : C\\n            Name                      : python3\\n            Used GPU Memory           : %s MiB\\n\\n' "$memory"
+    fi ;;
   *) [ $mode = idle ] || echo "1, python3, 1024" ;;
 esac`,
   docker: `printf 'a1\\tweb\\tnginx\\trunning\\tUp 2 days\\t\\nb2\\tjob\\tbusybox\\texited\\tExited (0)\\t\\n'`,
@@ -24,7 +27,7 @@ esac`,
   ps: `echo "1 0.5 2048 init /sbin/init"`,
 };
 type Command = keyof typeof OUTPUT;
-type Mode = "ok" | "idle" | "slow" | "hang" | "fail" | "empty" | "error text" | "fault text" | "fault fields";
+type Mode = "ok" | "busy" | "idle" | "slow" | "hang" | "fail" | "empty" | "error text" | "fault text" | "fault fields";
 
 let cleanup: (() => void)[] = [];
 afterEach(() => {
@@ -101,10 +104,10 @@ function startAgent(dir: string, { dockerHost = dockerHostIn(dir), interval = 1 
   const reader = proc.stdout.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-  const next = async (): Promise<NodeTelemetry> => {
+  const nextOrEnd = async (): Promise<NodeTelemetry | undefined> => {
     while (!buffer.includes("\n")) {
       const { value, done } = await reader.read();
-      if (done) throw new Error("The agent stopped");
+      if (done) return undefined; // Killing the agent can leave an unterminated line.
       buffer += decoder.decode(value, { stream: true });
     }
     const end = buffer.indexOf("\n");
@@ -112,9 +115,15 @@ function startAgent(dir: string, { dockerHost = dockerHostIn(dir), interval = 1 
     buffer = buffer.slice(end + 1);
     return JSON.parse(line);
   };
+  const next = async () => {
+    const line = await nextOrEnd();
+    if (line === undefined) throw new Error("The agent stopped");
+    return line;
+  };
   return {
     proc,
     next,
+    nextOrEnd,
     closeStdout: () => reader.cancel(),
     /** The first sample that matches; the test's own timeout bounds the wait. */
     async until(matches: (sample: NodeTelemetry) => boolean): Promise<NodeTelemetry> {
@@ -150,11 +159,13 @@ printf 'a1\\tweb\\tnginx\\t%s\\tstatus\\t\\n' "$state"
     /** Listens on the socket. `reply` answers a subscription; without one the daemon is frozen. */
     daemon(reply?: string) {
       const subscribers = new Set<Bun.Socket>();
+      let everSubscribed = false;
       rmSync(file("docker.sock"), { force: true });
       const server = Bun.listen({
         unix: file("docker.sock"),
         socket: {
           data(socket) {
+            everSubscribed = true;
             if (reply) socket.write(reply);
             subscribers.add(socket);
           },
@@ -165,6 +176,7 @@ printf 'a1\\tweb\\tnginx\\t%s\\tstatus\\t\\n' "$state"
       cleanup.push(stop);
       return {
         subscribers,
+        everSubscribed: () => everSubscribed,
         stop,
         send(data: string) {
           for (const socket of subscribers) socket.write(data);
@@ -179,9 +191,6 @@ const EVENT = `{"Type":"container","Action":"die","Actor":{"ID":"a1"}}\n`;
 
 /** False for a line that carries only the containers. */
 const isSample = (line: object): boolean => "cpu" in line;
-
-/** The next line, or nothing once the agent has ended. */
-const nextOrEnd = (agent: ReturnType<typeof startAgent>) => agent.next().catch(() => undefined);
 
 /** Everything the agent prints before its `count`th sample, that one included. */
 async function linesUntilSample(agent: ReturnType<typeof startAgent>, count: number): Promise<NodeTelemetry[]> {
@@ -294,7 +303,9 @@ describe.skipIf(process.platform !== "linux")("telemetry agent", () => {
       const agent = startAgent(commands.dir);
       const gpuRuns = () => commands.runs("nvidia-smi").filter((run) => !run.includes("TEMPERATURE"));
       expect((await agent.until((s) => !s.stale)).gpu.processes).toMatchObject([{ pid: 1, name: "python3", memoryMiB: 1024 }]);
-      while (gpuRuns().length < 4) await agent.next();
+      commands.set("nvidia-smi", "busy");
+      const busy = await agent.until((s) => s.gpu.processes[0]?.memoryMiB === 2048);
+      expect(busy.memory.gpuAllocatedBytes).toBe(2 * 1024 ** 3);
 
       commands.set("nvidia-smi", "idle");
       const idle = await agent.until((s) => s.gpu.utilPct === 0 && s.gpu.processes.length === 0);
@@ -396,9 +407,13 @@ describe.skipIf(process.platform !== "linux")("telemetry agent", () => {
           while (samples < 9) if (isSample(await agent.next())) samples++;
           agent.proc.kill();
           // What it printed before it ended counts too, and it may have been about to print one more.
-          for (let line = await nextOrEnd(agent); line; line = await nextOrEnd(agent)) if (isSample(line)) samples++;
-          expect(docker.lists().length).toBeLessThanOrEqual(Math.ceil((samples + 1) / 4));
-          if (name === "remote") expect(daemon?.subscribers.size).toBe(0);
+          for (let line = await agent.nextOrEnd(); line !== undefined; line = await agent.nextOrEnd()) {
+            if (isSample(line)) samples++;
+          }
+          const lists = docker.lists().length;
+          expect(lists).toBeGreaterThanOrEqual(2);
+          expect(lists).toBeLessThanOrEqual(Math.ceil((samples + 1) / 4));
+          if (name === "remote") expect(daemon?.everSubscribed()).toBe(false);
         })
       );
     },
@@ -466,10 +481,28 @@ describe.skipIf(process.platform !== "linux")("telemetry agent", () => {
     const preamble = "import sys, threading\nsys.dont_write_bytecode = True\nsys.path.insert(0, sys.argv[1])\nimport agent\n";
     const run = Bun.spawnSync([PYTHON, "-c", preamble + script, import.meta.dir], {
       env: { ...process.env, PATH, DOCKER_HOST: "unix:///nonexistent" },
+      timeout: TEST_TIMEOUT_MS,
     });
     expect(run.stderr.toString()).toBe("");
+    expect(run.exitCode).toBe(0);
     return run.stdout.toString();
   };
+
+  test("interface rates restart after a missing interface or unreadable counters", () => {
+    const printed = inAgent(`
+import json
+addrs = {"nic": agent.ipaddress.ip_interface("10.0.0.1/24")}
+previous = {}
+rates = []
+for value in (100, 120, "absent", 500, 510, None, 900, 930):
+    roles = [] if value == "absent" else [("nic", "fabric")]
+    agent.read_int = lambda path, default=0: default if value is None else value
+    interfaces, previous = agent.read_interfaces(roles, addrs, previous, 2)
+    rates.extend([i["rxBps"], i["txBps"]] for i in interfaces)
+print(json.dumps(rates))
+`);
+    expect(JSON.parse(printed)).toEqual([[0, 0], [10, 10], [0, 0], [5, 5], [0, 0], [0, 0], [15, 15]]);
+  });
 
   test("an nvidia-smi left running that ends, goes silent, prints an error or is not read for long is replaced, at most every 30 s", () => {
     const printed = inAgent(`
@@ -485,14 +518,15 @@ def single():
 def loop(script):
     # "-lms 500", added for nvidia-smi, only fills the script's arguments here.
     return agent.SmiLoop(["/bin/sh", "-c", script + "; exec ${Bun.which("sleep")} 60"], b"|", parse, single)
-def until(loop, wanted):
-    """Reads without moving the clock: how fast the shell prints does not matter."""
-    while loop.read() != wanted:
-        pass
+def read_ready(loop):
+    # Wait on the real pipe without advancing the simulated clock.
+    if not agent.select.select([loop.proc.stdout], [], [], 5)[0]:
+        raise TimeoutError("loop did not print")
+    return loop.read()
 
 live = loop("printf 'one|two|thr'")
 print(live.read(), live.proc is not None)
-until(live, "two")
+print(read_ready(live))
 print("rest", live.partial)
 now = 2.0
 print(live.read(), live.proc is not None)  # nothing new yet
@@ -508,13 +542,12 @@ print("after 30 s", live.proc is not None, live.proc.pid != old.pid, len(agent.r
 
 ended = loop("exit 0")
 ended.read()
-ended.proc.wait()
+ended.proc.wait(timeout=5)
 print(ended.read(), ended.proc)
 
 broken = loop("printf 'good|bad|'")
 broken.read()
-while broken.proc:
-    broken.read()
+read_ready(broken)
 print(broken.read(), broken.proc)  # a reading that cannot be used ends it at once
 
 missing = agent.SmiLoop(["/not/installed"], b"|", parse, single)
@@ -530,6 +563,7 @@ for proc in agent.running:
 `);
     expect(printed.trim().split("\n")).toEqual([
       "single True",
+      "two",
       "rest b'thr'",
       "single True",
       "single None -9",
@@ -679,7 +713,10 @@ def read():
 agent.GRACE_SEC = 20  # so a busy test machine is not a failure; stop() returns as soon as the thread ends
 source = agent.Source(read, None, 1)
 source.refresh(0)
+deadline = time.monotonic() + 5
 while not agent.running:
+    if time.monotonic() >= deadline:
+        raise TimeoutError("command did not start")
     time.sleep(0.001)
 agent.stop()
 print(source.thread.is_alive(), len(begun), [proc.poll() for proc in begun], source.result)

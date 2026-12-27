@@ -59,7 +59,7 @@ export class TerminalState {
       }
       const next = text.charCodeAt(i);
       if (next === 0x1b) this.at = ESCAPE;
-      else if (next === 0x18 || next === 0x1a) this.at = TEXT;
+      else if (next === 0x18 || next === 0x1a || next === 0x9c) this.at = TEXT; // CAN, SUB, ST
       else if (this.at === CONTROL) this.control(next);
       else if (this.at === TITLE) this.at = next === 0x07 ? TEXT : TITLE;
       else if (this.at === ESCAPE) this.escape(next);

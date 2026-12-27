@@ -23,7 +23,7 @@ interface ProbeRunner {
   results: FabricProbeResult[];
   /** `pairKey` of the probe in flight. One runs at a time. */
   running: string | null;
-  failure: { pair: string; message: string } | null;
+  failure: { source: NodeId; target: NodeId; message: string } | null;
   run: (source: NodeId, target: NodeId) => void;
 }
 
@@ -41,13 +41,23 @@ function useProbes(probes: FabricProbeResult[]): ProbeRunner {
       const result = await postJson<FabricProbeResult>("/api/fabric/probe", { source, target });
       setResponses((prev) => [...prev.filter((p) => pairKey(p.source, p.target) !== pair), result]);
     } catch (err) {
-      setFailure({ pair, message: `Probe ${source} → ${target} failed: ${errorMessage(err)}` });
+      setFailure({ source, target, message: errorMessage(err) });
     } finally {
       setRunning(null);
     }
   }
 
   return { results: [...probes, ...responses], running, failure, run };
+}
+
+/** The console announces every failure once. Parallel lanes only mirror it visually. */
+function ProbeFailure({ failure, lane }: { failure: ProbeRunner["failure"]; lane?: string }) {
+  if (!failure || (lane && lane !== pairKey(failure.source, failure.target))) return null;
+  return (
+    <div className="notice-error" role={lane ? undefined : "alert"} aria-hidden={lane ? true : undefined}>
+      Probe {failure.source} → {failure.target} failed: {failure.message}
+    </div>
+  );
 }
 
 /** The newest fabric measurement on a subnet between two nodes, in either direction. */
@@ -151,7 +161,7 @@ function PairLane({ link, probes }: { link: FabricLink; probes: ProbeRunner }) {
         </span>
         <span>{b.node.label} → {a.node.label} <strong style={{ color: b.node.accent }}>{formatBps(bToA)}</strong></span>
       </div>
-      {probes.failure?.pair === pair && <div className="notice-error" role="alert">{probes.failure.message}</div>}
+      <ProbeFailure failure={probes.failure} lane={pair} />
     </article>
   );
 }
@@ -274,7 +284,7 @@ function PeerProbe({ nodes, probes }: { nodes: NodeSnapshot[]; probes: ProbeRunn
           {probing ? "PROBING…" : "PROBE RTT"}
         </button>
       </div>
-      {probes.failure?.pair === pair && <div className="notice-error" role="alert">{probes.failure.message}</div>}
+      <ProbeFailure failure={probes.failure} />
       <div className="probe-result mono" aria-live="polite">
         {!result ? (
           <span>No probe recorded for {source} → {target}.</span>
@@ -322,6 +332,10 @@ function PeerProbe({ nodes, probes }: { nodes: NodeSnapshot[]; probes: ProbeRunn
 
 export function FabricBridge({ nodes, links, probes }: FabricBridgeProps) {
   const runner = useProbes(probes);
+  return <FabricPanel nodes={nodes} links={links} runner={runner} />;
+}
+
+export function FabricPanel({ nodes, links, runner }: Omit<FabricBridgeProps, "probes"> & { runner: ProbeRunner }) {
   return (
     <div className="fabric-panel">
       <div className="panel-header">

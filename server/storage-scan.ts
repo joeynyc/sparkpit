@@ -21,7 +21,7 @@ export const STORAGE_SCAN = [
 const SIZED_ROW = /^([\d.,]+)([MGTPE])\t\//;
 
 /** Whether `du` ran to its end: this header follows the sorted list. */
-export const hasFinalList = (stdout: string) => stdout.includes(DOCKER_HEADER);
+export const hasFinalList = (stdout: string) => stdout.includes(`\n${DOCKER_HEADER}\n`);
 
 /** What to show for a scan's output, complete or not. */
 export function storageReport(stdout: string, stderr: string): string {

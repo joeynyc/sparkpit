@@ -102,6 +102,12 @@ describe("storageReport", () => {
     expect(storageReport(HEADER, many).match(/\t/g)).toHaveLength(16);
   });
 
+  test("a directory named like the Docker header does not end the progress report", () => {
+    const partial = `${HEADER}2T\t/h/=== DOCKER DISK ===\n`;
+    expect(hasFinalList(partial)).toBe(false);
+    expect(storageReport(partial, cut)).toContain("2T\t/h/c\n12G\t/h/d");
+  });
+
   test("once du has ended, it is the command's own report", () => {
     const done = `${HEADER}2T\t/h/c\n=== DOCKER DISK ===\n`;
     expect(storageReport(done, cut)).toBe(done);

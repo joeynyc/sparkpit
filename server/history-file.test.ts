@@ -72,6 +72,24 @@ test("a clock that is wrong for one point costs only that point", async () => {
   }
 });
 
+test("damaged slots and points do not hide valid neighbors or later Sparks", () => {
+  const good = [point(NOW - 3000), point(NOW - 1000)];
+  const later = [point(NOW)];
+  const cases: [unknown, HistoryPoint[]][] = [
+    [null, []],
+    [{ length: 1e9 }, []],
+    [[good[0], null, { ts: NOW }, good[1]], good],
+    [[good[0], null, point(NOW - 5000), good[1]], good],
+  ];
+  for (const [points, expected] of cases) {
+    const nodes = {
+      "spark-0": { ...NODES["spark-0"], points },
+      "spark-1": { ...NODES["spark-1"], points: later },
+    };
+    expect(loadText(JSON.stringify({ version: 1, nodes }))).toEqual({ "spark-0": expected, "spark-1": later });
+  }
+});
+
 test("a leftover temporary file is replaced, never written through", async () => {
   const victim = path.join(dir, "victim");
   const partial = `${file}.tmp`;

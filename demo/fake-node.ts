@@ -57,7 +57,6 @@ const stateDir = process.env.FAKE_STATE_DIR;
 const index = Number(/\d+$/.exec(host)?.[0] ?? 0) - 1;
 const hostname = `spark-0${index + 1}`;
 
-const offline = () => !!stateDir && existsSync(join(stateDir, `drop-${host}`));
 const stateFile = (name: string): string | undefined => {
   try {
     return stateDir ? readFileSync(join(stateDir, `${name}-${host}`), "utf8") : undefined;
@@ -374,7 +373,7 @@ async function streamTelemetry(): Promise<void> {
     return Buffer.concat([length, frame]);
   };
   const send = (line: string) => process.stdout.write(deflate ? frameOf(line) : line);
-  while (!offline()) {
+  while (!flagged("drop")) {
     if (flagged("noise")) process.stdout.write("noise\n");
     if (flagged("damage")) send('{"hostname":\n');
     const line = stateFile("lines") || `${JSON.stringify(sample())}\n`;
@@ -579,7 +578,7 @@ if (!TOPOLOGIES.includes(topology)) {
   process.exitCode = 255;
 } else if (args.includes("-O")) {
   process.exitCode = 0; // a request to the shared connection, and the demo has none
-} else if (offline()) {
+} else if (flagged("drop")) {
   console.error(`ssh: connect to host ${host} port 22: Connection timed out`);
   process.exitCode = 255;
 } else if (command === "python3 -u -" || command === "python3 -u - deflate") {
@@ -592,7 +591,7 @@ if (!TOPOLOGIES.includes(topology)) {
   const { text, exitCode } = answer(cmd);
   // A disk scan reports each directory on stderr as it finds it, long before the sorted answer.
   if (cmd.includes("du -h")) process.stderr.write(text.match(/^\S+\t.*\n/gm)?.reverse().join("") ?? "");
-  while (stateDir && existsSync(join(stateDir, `hold-${host}`))) await Bun.sleep(20);
+  while (flagged("hold")) await Bun.sleep(20);
   // A failing command writes to stderr; the caller's `2>&1` decides where that lands.
   (exitCode === 0 || cmd.includes("2>&1") ? process.stdout : process.stderr).write(`${text}\n`);
   process.exitCode = exitCode;
