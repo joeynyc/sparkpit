@@ -701,8 +701,8 @@ def read_listening_ports():
 # --- Main loop -------------------------------------------------------------
 
 
-# The server asks for "deflate": one zlib stream of the lines. Run by hand, the agent prints them plain.
-deflate = zlib.compressobj() if zlib and "deflate" in sys.argv[1:] else None
+# The server asks for "deflate": one raw deflate stream of the lines. Run by hand, the agent prints them plain.
+deflate = zlib.compressobj(wbits=-15) if zlib and "deflate" in sys.argv[1:] else None
 
 
 def send(message):
@@ -710,6 +710,7 @@ def send(message):
     if deflate:
         # Each line is matched against earlier ones. The sync flush lets the server read this one now.
         data = deflate.compress(data) + deflate.flush(zlib.Z_SYNC_FLUSH)
+        data = len(data).to_bytes(4, "big") + data
     sys.stdout.buffer.write(data)
     sys.stdout.flush()
 

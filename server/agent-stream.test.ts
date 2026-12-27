@@ -1,21 +1,24 @@
 import { describe, expect, test } from "bun:test";
 import path from "node:path";
-import { constants, createDeflate } from "node:zlib";
-import { agentLines, MAX_LINE_CHARS } from "./agent-stream";
+import { constants, createDeflateRaw } from "node:zlib";
+import { AgentLines, MAX_LINE_CHARS } from "./agent-stream";
 
 const MARKER = Buffer.from("\n\0deflate\n");
 const SAMPLES = Array.from({ length: 5 }, (_, i) => JSON.stringify({ tick: i, name: "service", state: "running" }));
 
-/** One zlib stream, cut after the sync flush that follows each text. */
+/** One frame per text, as `send` in agent.py writes them. */
 async function deflated(texts: string[]): Promise<Buffer[]> {
-  const deflate = createDeflate();
+  const deflate = createDeflateRaw();
   let parts: Buffer[] = [];
   deflate.on("data", (part: Buffer) => parts.push(part));
   const blocks: Buffer[] = [];
   for (const text of texts) {
     deflate.write(text);
     await new Promise<void>((resolve) => deflate.flush(constants.Z_SYNC_FLUSH, () => resolve()));
-    blocks.push(Buffer.concat(parts));
+    const frame = Buffer.concat(parts);
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(frame.length);
+    blocks.push(Buffer.concat([length, frame]));
     parts = [];
   }
   return blocks;
@@ -44,30 +47,20 @@ function streamOf(chunks: Iterable<Uint8Array>, then: "ends" | "stays open" = "e
 /** The JSON lines read, and the error that ended reading, if any. */
 async function read(stream: ReadableStream<Uint8Array>): Promise<{ lines: string[]; error?: string }> {
   const lines: string[] = [];
+  const input = new AgentLines();
   try {
-    for await (const batch of agentLines(stream)) lines.push(...batch.filter((line) => line.startsWith("{")));
+    for await (const chunk of stream) lines.push(...input.push(chunk).filter((line) => line.startsWith("{")));
   } catch (err) {
     return { lines, error: (err as Error).message };
   }
   return { lines };
 }
 
-describe("agentLines", () => {
+describe("AgentLines", () => {
   test("delivers each sample when it arrives, without waiting for more data", async () => {
-    let send: (chunk: Uint8Array) => void = () => {};
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        send = (chunk) => controller.enqueue(chunk);
-      },
-    });
-    const lines = agentLines(stream);
-    send(MARKER);
-    expect((await lines.next()).value).toEqual(["", "\0deflate"]);
-    for (const [i, block] of (await samples()).entries()) {
-      send(block);
-      expect((await lines.next()).value).toEqual([SAMPLES[i]]);
-    }
-    await lines.return(undefined);
+    const input = new AgentLines();
+    expect(input.push(MARKER)).toEqual(["", "\0deflate"]);
+    for (const [i, block] of (await samples()).entries()) expect(input.push(block)).toEqual([SAMPLES[i]]);
   });
 
   test("skips a banner, even one with odd bytes and no final newline", async () => {
@@ -126,9 +119,11 @@ describe("agentLines", () => {
     function* endless() {
       for (; ; sent++) yield Buffer.alloc(65536, "a");
     }
-    for (const chunks of [[MARKER, bomb], endless()]) {
+    const [, long] = await deflated(["a", `${"a".repeat(MAX_LINE_CHARS / 4)}\n`]);
+    const manyLong = Buffer.concat([...(await deflated([`${"a".repeat(MAX_LINE_CHARS / 4)}\n`])), ...Array(8).fill(long)]);
+    for (const chunks of [[MARKER, bomb], [MARKER, manyLong], endless()]) {
       const { stream, state } = streamOf(chunks, "stays open");
-      expect(await read(stream)).toEqual({ lines: [], error: expect.stringContaining("longer than") });
+      expect(await read(stream)).toEqual({ lines: [], error: expect.stringContaining("characters at once") });
       expect(state.cancelled).toBe(true);
     }
     expect(sent * 65536).toBeLessThan(2 * MAX_LINE_CHARS);

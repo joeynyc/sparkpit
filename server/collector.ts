@@ -17,7 +17,7 @@ import type {
   NodeUpdate,
   SlowNodeField,
 } from "../shared/types";
-import { agentLines, MARKER_LINE } from "./agent-stream";
+import { AgentLines, MARKER_LINE } from "./agent-stream";
 import { NODES, NODE_IDS } from "./config";
 import { planProbe, probeCommand, ProbeError, probeResult } from "./fabric-probe";
 import { sampleLocalHost } from "./local-host";
@@ -394,12 +394,13 @@ export class FleetCollector {
     const run = this.streamRuns[id];
     let compressed = false;
     let pinged = false;
-    for await (const lines of agentLines(stdout)) {
+    const input = new AgentLines();
+    for await (const chunk of stdout) {
       this.checkForSleep();
       if (run !== this.streamRuns[id]) return; // read before the sleep, so no longer true
       // Any data counts, not only a whole sample: a large one can take long on a slow link.
       this.silentTicks[id] = 0;
-      for (const line of lines) {
+      for (const line of input.push(chunk)) {
         if (line === MARKER_LINE) {
           compressed = true;
           continue;
