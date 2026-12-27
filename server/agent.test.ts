@@ -21,7 +21,7 @@ esac`,
   ps: `echo "1 0.5 2048 init /sbin/init"`,
 };
 type Command = keyof typeof OUTPUT;
-type Mode = "ok" | "hang" | "fail" | "empty" | "error text";
+type Mode = "ok" | "slow" | "hang" | "fail" | "empty" | "error text";
 
 let cleanup: (() => void)[] = [];
 afterEach(() => {
@@ -43,6 +43,7 @@ function fakeCommands(modes: Partial<Record<Command, Mode>> = {}) {
 read -r mode < "${file}.mode"
 case $mode in
   hang) echo $$ >> "${file}.hung"; exec ${Bun.which("sleep")} 60 ;;
+  slow) ${Bun.which("sleep")} 0.4 ;;
   fail) exit 1 ;;
   empty) exit 0 ;;
   "error text") echo "Failed to initialize NVML: Driver/library version mismatch"; exit 18 ;;
@@ -190,12 +191,47 @@ describe.skipIf(process.platform !== "linux")("telemetry agent", () => {
   );
 
   /** What a Python script prints after importing the agent as a module. */
-  const inAgent = (script: string): string => {
+  const inAgent = (script: string, PATH = process.env.PATH): string => {
     const preamble = "import sys, threading\nsys.dont_write_bytecode = True\nsys.path.insert(0, sys.argv[1])\nimport agent\n";
-    const run = Bun.spawnSync([PYTHON, "-c", preamble + script, import.meta.dir]);
+    const run = Bun.spawnSync([PYTHON, "-c", preamble + script, import.meta.dir], { env: { ...process.env, PATH } });
     expect(run.stderr.toString()).toBe("");
     return run.stdout.toString();
   };
+
+  test("the first sample waits for commands that are only slow", () => {
+    const commands = fakeCommands({ docker: "slow", "nvidia-smi": "slow", ip: "slow" });
+    const printed = inAgent(
+      `
+import time, types
+def one_sample(seconds):
+    raise KeyboardInterrupt
+agent.time = types.SimpleNamespace(monotonic=time.monotonic, sleep=one_sample)
+agent.FIRST_GRACE_SEC = 30  # so a busy test machine is not a failure; the wait ends with the last command
+try:
+    agent.main()
+except KeyboardInterrupt:
+    pass
+`,
+      commands.dir
+    );
+    const first: NodeTelemetry = JSON.parse(printed);
+    expect(first.stale).toBeUndefined();
+    expect(first.gpu.utilPct).toBe(87);
+    expect(first.containers).toHaveLength(2);
+  });
+
+  test("a command that cannot be run counts as not installed", () => {
+    const commands = fakeCommands();
+    chmodSync(path.join(commands.dir, "docker"), 0o644);
+    writeFileSync(path.join(commands.dir, "ss"), "not a program");
+    commands.uninstall("nvidia-smi");
+    // The last PATH entry is a file, which changes the error for a missing command.
+    const printed = inAgent(
+      `print([agent.run_cmd([name]) for name in ("docker", "ss", "nvidia-smi")])`,
+      `${commands.dir}:${commands.dir}/ip`
+    );
+    expect(printed).toBe("['', '', '']\n");
+  });
 
   test("a read that never returns is not started again until it does", () => {
     const printed = inAgent(`

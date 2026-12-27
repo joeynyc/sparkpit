@@ -1,6 +1,6 @@
 import { isIPv4 } from "node:net";
 import { DISK_CRITICAL_PCT, DISK_WARN_PCT } from "../shared/disk";
-import { HISTORY_LIMIT } from "../shared/fleet-state";
+import { HISTORY_LIMIT, hasReading } from "../shared/fleet-state";
 import type {
   AgentSource,
   AlertItem,
@@ -316,7 +316,11 @@ export class FleetCollector {
     history.push(point);
     if (history.length > HISTORY_LIMIT) history.splice(0, history.length - HISTORY_LIMIT);
 
-    if (this.initialProbePending && NODE_IDS.every((key) => this.nodes[key].connected)) {
+    // It runs once, so it waits for the interfaces it measures.
+    if (
+      this.initialProbePending &&
+      NODE_IDS.every((key) => this.nodes[key].connected && hasReading(this.nodes[key], "interfaces"))
+    ) {
       this.initialProbePending = false;
       this.runFabricProbe(NODE_IDS[0], NODE_IDS[1]).catch((err) => console.warn("Initial fabric probe failed:", err));
     }

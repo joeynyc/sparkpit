@@ -7,7 +7,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { applyTick } from "../shared/fleet-state";
-import type { ExecResult, FabricProbeResult, FleetStatePayload, NodeId, ServerMessage } from "../shared/types";
+import type { ExecResult, FabricProbeResult, FleetStatePayload, NodeId, NodeTelemetry, ServerMessage } from "../shared/types";
 
 const REPO = path.resolve(import.meta.dir, "..");
 const TOKEN = "fleet-integration-test-token-0123456789";
@@ -66,9 +66,12 @@ const connectedNodes = (state: FleetStatePayload) =>
 async function startFleet(
   size: number,
   topology: "ring" | "mesh" | "switch",
-  intervalMs = 200
+  intervalMs = 200,
+  /** `stale` JSON the first node's samples carry from the start. */
+  stale?: NodeTelemetry["stale"]
 ): Promise<Fleet> {
   const stateDir = mkdtempSync(path.join(tmpdir(), "sparkpit-fleet-"));
+  if (stale) writeFileSync(path.join(stateDir, "stale-demo-spark-1"), JSON.stringify(stale));
   const port = freePort();
   const ids = Array.from({ length: size }, (_, i) => `spark-${i}`);
   const hosts = ids.map((_, i) => `demo-spark-${i + 1}`);
@@ -302,6 +305,25 @@ test(
       return !staleAlert(state) && state;
     });
     expect(recovered.nodes["spark-0"].stale).toEqual({});
+  },
+  TEST_TIMEOUT_MS
+);
+
+test(
+  "the automatic probe of a pair waits until both nodes' interfaces were read",
+  async () => {
+    const fleet = await startFleet(2, "ring", 200, { interfaces: null });
+    // Both nodes are connected here. A real delay: the expectation is that nothing happens.
+    await Bun.sleep(1500);
+    expect(fleet.received("ping")).toEqual([]);
+
+    rmSync(path.join(fleet.stateDir, "stale-demo-spark-1"));
+    const probed = await until("the automatic probe", async () => {
+      const state = await fleet.state();
+      return state.probes.length > 0 && state;
+    });
+    expect(probed.probes).toMatchObject([{ source: "spark-0", target: "spark-1" }]);
+    expect(probed.probes[0].paths).toHaveLength(3);
   },
   TEST_TIMEOUT_MS
 );
