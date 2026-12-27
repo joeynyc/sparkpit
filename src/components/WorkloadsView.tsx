@@ -4,7 +4,7 @@ import type { NodeId, NodeSnapshot } from "../../shared/types";
 import { api, errorMessage } from "../api";
 import type { ContainerActions } from "../container-actions";
 import { formatBytes } from "../utils/format";
-import { ContainerTable, listedContainers } from "./ContainerTable";
+import { ContainerTable, type Kept, keepRunning, listedContainers } from "./ContainerTable";
 
 interface WorkloadsViewProps {
   nodes: Record<NodeId, NodeSnapshot>;
@@ -24,8 +24,8 @@ const VISIBLE_PORTS = 14;
 /** Fleets with more containers than this get the table layout that lets the browser skip off-screen rows. */
 const LONG_LIST = 300;
 
-const countContainers = (nodes: NodeSnapshot[], onlyRunning = false) =>
-  nodes.reduce((total, node) => total + listedContainers(node.containers, onlyRunning).length, 0);
+const countContainers = (nodes: NodeSnapshot[], kept?: Kept) =>
+  nodes.reduce((total, node) => total + listedContainers(node.containers, kept?.[node.id]).length, 0);
 
 /** Whether the fleet needs the long layout; undefined while Sparks that have not reported yet could still decide it. */
 export function needsLongLayout(nodes: NodeSnapshot[]): boolean | undefined {
@@ -110,7 +110,8 @@ export function sameWorkloads(
 export const WorkloadsView = memo(function WorkloadsView({ nodes, actions }: WorkloadsViewProps) {
   const { running, failures } = useSyncExternalStore(actions.subscribe, actions.getState, actions.getState);
   const [filterNode, setFilterNode] = useState<NodeId | null>(null);
-  const [onlyRunning, setOnlyRunning] = useState(false);
+  // Set while RUNNING ONLY is on.
+  const [kept, setKept] = useState<Kept>();
   const [logDrawer, setLogDrawer] = useState<LogDrawer | null>(null);
   const drawerRef = useRef<HTMLDivElement | null>(null);
   // Settled once, for the whole fleet: columns must not shift under the pointer later.
@@ -124,7 +125,9 @@ export const WorkloadsView = memo(function WorkloadsView({ nodes, actions }: Wor
 
   const fleetNodes = Object.values(nodes);
   const visibleNodes = filterNode === null ? fleetNodes : fleetNodes.filter((node) => node.id === filterNode);
-  const rowCount = countContainers(visibleNodes, onlyRunning);
+  const listed = kept && keepRunning(kept, fleetNodes);
+  if (listed !== kept) setKept(listed);
+  const rowCount = countContainers(visibleNodes, listed);
   if (long === undefined) {
     const settled = needsLongLayout(fleetNodes);
     if (settled !== undefined) setLong(settled);
@@ -219,18 +222,19 @@ export const WorkloadsView = memo(function WorkloadsView({ nodes, actions }: Wor
             ))}
             <button
               type="button"
-              className={`btn btn-sm ${onlyRunning ? "btn-primary" : ""}`}
-              aria-pressed={onlyRunning}
-              onClick={() => setOnlyRunning((v) => !v)}
+              className={`btn btn-sm ${kept ? "btn-primary" : ""}`}
+              aria-pressed={kept !== undefined}
+              title="Containers that stop stay listed until you switch this off"
+              onClick={() => setKept(kept ? undefined : {})}
             >
-              RUNNING ONLY: {onlyRunning ? "ON" : "OFF"}
+              RUNNING ONLY: {kept ? "ON" : "OFF"}
             </button>
           </div>
         </div>
 
         <ContainerTable
           nodes={visibleNodes}
-          onlyRunning={onlyRunning}
+          kept={listed}
           count={rowCount}
           long={long === true}
           running={running}

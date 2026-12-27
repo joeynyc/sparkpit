@@ -1065,6 +1065,12 @@ body {
   vertical-align: middle;
 }
 
+.container-table td {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .data-table tr:hover td {
   background: rgba(255, 255, 255, 0.025);
 }
@@ -1092,6 +1098,32 @@ body {
   color: var(--fg-muted);
 }
 
+/* Columns and row heights do not depend on the content, so a changed status cannot move any button. */
+.container-table {
+  table-layout: fixed;
+  min-width: 940px;
+}
+
+.container-table:not(.long) th:nth-child(1) { width: 10%; }
+.container-table:not(.long) th:nth-child(2) { width: 21%; }
+.container-table:not(.long) th:nth-child(4) { width: 112px; }
+.container-table:not(.long) th:nth-child(5) { width: 20%; }
+.container-table:not(.long) th:nth-child(7) { width: 176px; }
+
+/* Tells about a dropped click to the left of the button, without moving anything. */
+.click-missed {
+  position: fixed;
+  z-index: 40;
+  transform: translateX(calc(-100% - 8px));
+  padding: 4px 8px;
+  border: 1px solid var(--amber);
+  background: var(--bg-panel-raised);
+  color: var(--amber);
+  font-size: 11px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
 /*
  * Fleets with many containers: every row stays in the page, but the browser skips style, layout and
  * paint for Sparks that are off screen. That needs blocks instead of table boxes, so columns are fixed.
@@ -1113,14 +1145,13 @@ body {
 
 .long tr {
   display: grid;
-  grid-template-columns: 8% minmax(0, 1.3fr) minmax(0, 1fr) 112px minmax(0, 1.1fr) minmax(0, 1fr) 176px;
+  grid-template-columns: 10% minmax(0, 1.3fr) minmax(0, 1fr) 112px minmax(0, 1.1fr) minmax(0, 1fr) 176px;
   align-items: center;
   border-bottom: 1px solid rgba(255, 255, 255, 0.045);
 }
 
 .long :is(th, td) {
   border-bottom: 0;
-  overflow-wrap: anywhere;
 }
 
 .long .empty {

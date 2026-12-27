@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { applyTick } from "../../shared/fleet-state";
 import type { ContainerInfo, FleetStatePayload, FleetTick, NodeSnapshot, NodeUpdate } from "../../shared/types";
 import { ContainerActions } from "../container-actions";
+import { keepRunning, listedContainers } from "./ContainerTable";
 import { needsLongLayout, sameWorkloads, WorkloadsView } from "./WorkloadsView";
 
 const container = (i: number): ContainerInfo => ({
@@ -66,4 +67,23 @@ test("the layout waits for Sparks that have not reported, and only for those", (
   expect(needsLongLayout([spark(301), spark(0, false)])).toBe(true);
   expect(needsLongLayout([spark(200), spark(100)])).toBe(false);
   expect(needsLongLayout([spark(0), spark(0)])).toBe(false);
+});
+
+test("rows are listed by name, so a container that stops keeps its place", () => {
+  const { nodes } = fleet(3);
+  // The order a Spark reports: running first.
+  nodes["spark-1"].containers = [container(0), container(2), { ...container(1), state: "exited" }];
+  const html = renderToStaticMarkup(<WorkloadsView nodes={nodes} actions={new ContainerActions()} />);
+  expect(html.match(/>app-\d+</g)).toEqual([">app-0<", ">app-1<", ">app-2<"]);
+});
+
+test("RUNNING ONLY keeps containers that stopped since, and adds those that started", () => {
+  const node = fleet(0).nodes["spark-1"];
+  const [a, b, c] = [container(0), { ...container(1), state: "exited" }, { ...container(2), state: "exited" }];
+  const before = keepRunning({}, [{ ...node, containers: [a, b, c] }]);
+  const list = [{ ...a, state: "exited" }, b, { ...c, state: "running" }];
+  const after = keepRunning(before, [{ ...node, containers: list }]);
+  expect(listedContainers(list, after["spark-1"]).map(({ id }) => id)).toEqual(["c0", "c2"]);
+  // The same object when nothing started: rendering it again would loop.
+  expect(keepRunning(after, [{ ...node, containers: [] }])).toBe(after);
 });

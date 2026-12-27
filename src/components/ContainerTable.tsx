@@ -1,15 +1,15 @@
 import { FileText, Play, RotateCw, Square } from "lucide-react";
-import { type CSSProperties, memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type CSSProperties, memo, useEffect, useMemo, useRef, useState } from "react";
 import type { ContainerInfo, NodeId, NodeSnapshot } from "../../shared/types";
-import { atLimit, type ContainerAction } from "../container-actions";
-import { inPlace, useHeldRows, useSettledClicks } from "./steady-rows";
+import { atLimit, type ContainerAction, type ContainerRef, isActing } from "../container-actions";
+import { useSettledClicks } from "./settled-clicks";
 
-const NONE: readonly string[] = [];
+const NONE: readonly ContainerRef[] = [];
 
 interface RowActions {
   /** Both callbacks must keep their identity between renders, or every row renders again. */
   onLogs: (nodeId: NodeId, name: string) => void;
-  onAction: (nodeId: NodeId, label: string, name: string, action: ContainerAction) => void;
+  onAction: (nodeId: NodeId, label: string, container: ContainerRef, action: ContainerAction) => void;
 }
 
 interface ContainerRowProps extends ContainerInfo, RowActions {
@@ -24,23 +24,23 @@ interface ContainerRowProps extends ContainerInfo, RowActions {
 
 /** Takes plain values, so a resent list renders only the rows whose content changed. */
 const ContainerRow = memo(function ContainerRow({
-  nodeId, label, accent, name, image, state, status, ports, acting, full, onLogs, onAction,
+  nodeId, label, accent, id, name, image, state, status, ports, acting, full, onLogs, onAction,
 }: ContainerRowProps) {
   const running = state === "running";
   const busy = acting || full;
   const why = acting ? " (in progress)" : full ? " (possible again when a running action ends)" : "";
   return (
     <tr>
-      <td>
+      <td title={label}>
         <span className="strong" style={{ color: accent }}>{label}</span>
       </td>
-      <td className="strong">{name}</td>
-      <td className="secondary ellipsis" style={{ maxWidth: 260 }}>{image}</td>
+      <td className="strong" title={name}>{name}</td>
+      <td className="secondary" title={image}>{image}</td>
       <td>
         <span className={`state-pill ${running ? "running" : "exited"}`}>{state}</span>
       </td>
-      <td className="secondary">{status}</td>
-      <td className="ellipsis" style={{ color: "var(--teal)", maxWidth: 220 }}>{ports || "--"}</td>
+      <td className="secondary" title={status}>{status}</td>
+      <td style={{ color: "var(--teal)" }} title={ports}>{ports || "--"}</td>
       <td className="controls">
         <div aria-busy={acting}>
           <button type="button" className="btn btn-sm" onClick={() => onLogs(nodeId, name)}>
@@ -51,18 +51,20 @@ const ContainerRow = memo(function ContainerRow({
               <button
                 type="button"
                 className="btn btn-sm"
+                data-action="restart"
                 title={`Restart${why}`}
                 disabled={busy}
-                onClick={() => onAction(nodeId, label, name, "restart")}
+                onClick={() => onAction(nodeId, label, { id, name }, "restart")}
               >
                 <RotateCw size={11} />
               </button>
               <button
                 type="button"
                 className="btn btn-sm btn-danger"
+                data-action="stop"
                 title={`Stop${why}`}
                 disabled={busy}
-                onClick={() => onAction(nodeId, label, name, "stop")}
+                onClick={() => onAction(nodeId, label, { id, name }, "stop")}
               >
                 <Square size={11} />
               </button>
@@ -71,9 +73,10 @@ const ContainerRow = memo(function ContainerRow({
             <button
               type="button"
               className="btn btn-sm"
+              data-action="start"
               title={`Start${why}`}
               disabled={busy}
-              onClick={() => onAction(nodeId, label, name, "start")}
+              onClick={() => onAction(nodeId, label, { id, name }, "start")}
             >
               <Play size={11} /> START
             </button>
@@ -84,35 +87,42 @@ const ContainerRow = memo(function ContainerRow({
   );
 });
 
-export const listedContainers = (containers: ContainerInfo[], onlyRunning: boolean) =>
-  onlyRunning ? containers.filter((c) => c.state === "running") : containers;
+/** Ids of the containers that RUNNING ONLY lists, per Spark. */
+export type Kept = Record<NodeId, ReadonlySet<string>>;
+
+/** Adds the running containers. None is taken out: a row that goes when its container stops would move the others. */
+export function keepRunning(kept: Kept, nodes: NodeSnapshot[]): Kept {
+  let next = kept;
+  for (const { id: nodeId, containers } of nodes) {
+    const ids = kept[nodeId];
+    const started = containers.filter(({ id, state }) => state === "running" && !ids?.has(id));
+    if (ids && started.length === 0) continue;
+    next = { ...next, [nodeId]: new Set([...(ids ?? []), ...started.map(({ id }) => id)]) };
+  }
+  return next;
+}
+
+export const listedContainers = (containers: ContainerInfo[], kept: ReadonlySet<string> | undefined) =>
+  kept ? containers.filter(({ id }) => kept.has(id)) : containers;
 
 type SparkRowsProps = RowActions & Pick<NodeSnapshot, "label" | "accent" | "containers"> & {
   nodeId: NodeId;
-  onlyRunning: boolean;
-  /** The rows as they were, when they must keep their places. */
-  held: ContainerInfo[] | undefined;
-  acting: readonly string[];
+  kept: ReadonlySet<string> | undefined;
+  acting: readonly ContainerRef[];
   full: boolean;
-  onMoved: () => void;
 };
 
 /** One Spark's containers; renders only when that Spark's list or actions change. */
-const SparkRows = memo(function SparkRows({
-  containers, onlyRunning, held, acting, onMoved, ...row
-}: SparkRowsProps) {
-  const listed = held ? inPlace(held, containers, onlyRunning) : listedContainers(containers, onlyRunning);
-  const places = listed.map((container) => container.id).join();
-  const lastPlaces = useRef(places);
-  useLayoutEffect(() => {
-    if (lastPlaces.current === places) return;
-    lastPlaces.current = places;
-    onMoved();
-  }, [places, onMoved]);
+const SparkRows = memo(function SparkRows({ containers, kept, acting, ...row }: SparkRowsProps) {
+  // By name only: a container that stops or starts must not move the rows an operator is aiming at.
+  const listed = useMemo(
+    () => [...listedContainers(containers, kept)].sort((a, b) => (a.name < b.name ? -1 : 1)),
+    [containers, kept]
+  );
   return (
     <tbody style={{ "--rows": listed.length } as CSSProperties}>
       {listed.map((container) => (
-        <ContainerRow key={container.id} {...row} {...container} acting={acting.includes(container.name)} />
+        <ContainerRow key={container.id} {...row} {...container} acting={isActing(acting, container)} />
       ))}
     </tbody>
   );
@@ -121,19 +131,18 @@ const SparkRows = memo(function SparkRows({
 interface ContainerTableProps extends RowActions {
   nodes: NodeSnapshot[];
   /** Containers with an action in progress, per Spark. */
-  running: Record<NodeId, readonly string[]>;
-  onlyRunning: boolean;
+  running: Record<NodeId, readonly ContainerRef[]>;
+  /** The ids to list, per Spark; undefined lists every container. */
+  kept: Kept | undefined;
   /** Rows in the whole list. */
   count: number;
   /** Lets the browser skip Sparks that are off screen; see `.data-table.long`. */
   long: boolean;
 }
 
-export function ContainerTable({ nodes, running, count, long, ...rest }: ContainerTableProps) {
-  const table = useRef<HTMLDivElement>(null);
-  const { onMoved, onClickCapture } = useSettledClicks(table);
-  const acting = Object.values(running).some((names) => names.length > 0);
-  const held = useHeldRows(table, nodes, rest.onlyRunning, acting);
+export function ContainerTable({ nodes, running, kept, count, long, ...rest }: ContainerTableProps) {
+  const scroller = useRef<HTMLDivElement>(null);
+  const { missed, onClickCapture } = useSettledClicks(scroller);
   // Building thousands of rows takes a while, so a long list adds one Spark at a time.
   const [ready, setReady] = useState(1);
   const drawn = long ? Math.min(ready, nodes.length) : nodes.length;
@@ -144,8 +153,13 @@ export function ContainerTable({ nodes, running, count, long, ...rest }: Contain
   }, [ready, nodes.length]);
 
   return (
-    <div className="table-scroll" ref={table} onClickCapture={onClickCapture}>
-      <table className={long ? "data-table long" : "data-table"}>
+    <div className="table-scroll" ref={scroller} onClickCapture={onClickCapture}>
+      {missed && (
+        <div role="status" className="mono click-missed" style={{ left: missed.x, top: missed.y }}>
+          The list just changed. Click again.
+        </div>
+      )}
+      <table className={long ? "container-table data-table long" : "container-table data-table"}>
         <thead>
           <tr>
             <th>NODE</th>
@@ -164,10 +178,9 @@ export function ContainerTable({ nodes, running, count, long, ...rest }: Contain
             label={label}
             accent={accent}
             containers={containers}
-            held={held?.[id] === containers ? undefined : held?.[id]}
+            kept={kept?.[id]}
             acting={running[id] ?? NONE}
             full={atLimit(running, id)}
-            onMoved={onMoved}
             {...rest}
           />
         ))}

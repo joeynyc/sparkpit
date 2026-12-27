@@ -31,7 +31,7 @@ beforeEach(() => {
 afterEach(() => restoreFetch());
 
 const stop = (actions: ContainerActions, nodeId: string, name: string) =>
-  actions.run(nodeId, nodeId.toUpperCase(), name, "stop");
+  actions.run(nodeId, nodeId.toUpperCase(), { id: `id-${name}`, name }, "stop");
 const sentTo = () => sent.map(({ nodeId, name }) => `${nodeId}/${name}`);
 
 test("a container takes one action at a time, whoever is watching", async () => {
@@ -40,7 +40,8 @@ test("a container takes one action at a time, whoever is watching", async () => 
   const first = stop(actions, "a", "web");
   leaveTab();
   await stop(actions, "a", "web");
-  await actions.run("a", "A", "web", "restart");
+  await actions.run("a", "A", { id: "id-web", name: "renamed" }, "restart");
+  await actions.run("a", "A", { id: "recreated", name: "web" }, "restart");
   expect(sentTo()).toEqual(["a/web"]);
 
   sent[0].answer(0);
@@ -61,7 +62,7 @@ test("containers with one name on two Sparks are independent", async () => {
 
   sent[1].answer(0);
   await onB;
-  expect(actions.getState().running).toEqual({ a: ["web"], b: [] });
+  expect(actions.getState().running).toEqual({ a: listOfA, b: [] });
   sent[0].answer(0);
   await onA;
 });

@@ -1,7 +1,8 @@
-import type { ExecResult, NodeId } from "../shared/types";
+import type { ContainerInfo, ExecResult, NodeId } from "../shared/types";
 import { errorMessage, postJson } from "./api";
 
 export type ContainerAction = "start" | "stop" | "restart";
+export type ContainerRef = Pick<ContainerInfo, "id" | "name">;
 
 /** The server runs at most 4 commands per Spark at once; one stays free for logs and scans. */
 const MAX_PER_NODE = 3;
@@ -9,16 +10,21 @@ const MAX_PER_NODE = 3;
 const MAX_TOTAL = 4;
 
 interface ActionsState {
-  /** Names of the containers with an action in progress, per node. A node's list changes only with its own actions. */
-  running: Record<NodeId, readonly string[]>;
+  /** The containers with an action in progress, per node. A node's list changes only with its own actions. */
+  running: Record<NodeId, readonly ContainerRef[]>;
   /** The latest failure of each container, until it is dismissed or an action on that container succeeds. */
   failures: Record<string, string>;
 }
 
 /** Whether no further action may start on the node. Nothing is queued: a click acts at once or not at all. */
 export function atLimit(running: ActionsState["running"], nodeId: NodeId): boolean {
-  const total = Object.values(running).reduce((sum, names) => sum + names.length, 0);
+  const total = Object.values(running).reduce((sum, acting) => sum + acting.length, 0);
   return total >= MAX_TOTAL || (running[nodeId]?.length ?? 0) >= MAX_PER_NODE;
+}
+
+/** Whether an action is in progress on the container. It may have been renamed, or replaced by one of the same name. */
+export function isActing(acting: readonly ContainerRef[], { id, name }: ContainerRef): boolean {
+  return acting.some((other) => other.id === id || other.name === name);
 }
 
 /** Actions in progress and their failures. Outlives the Workloads tab, so leaving it cannot unlock a container. */
@@ -35,11 +41,12 @@ export class ContainerActions {
 
   readonly getState = () => this.state;
 
-  readonly run = async (nodeId: NodeId, label: string, name: string, action: ContainerAction): Promise<void> => {
+  readonly run = async (nodeId: NodeId, label: string, container: ContainerRef, action: ContainerAction): Promise<void> => {
+    const { name } = container;
     const before = this.state.running;
-    const names = before[nodeId] ?? [];
-    if (names.includes(name) || atLimit(before, nodeId)) return;
-    this.update({ running: { ...before, [nodeId]: [...names, name] } });
+    const acting = before[nodeId] ?? [];
+    if (isActing(acting, container) || atLimit(before, nodeId)) return;
+    this.update({ running: { ...before, [nodeId]: [...acting, container] } });
 
     let problem: string | null;
     try {
@@ -54,7 +61,7 @@ export class ContainerActions {
     const { [key]: _, ...failures } = this.state.failures;
     if (problem !== null) failures[key] = `docker ${action} ${name} on ${label} failed: ${problem}`;
     const { running } = this.state;
-    this.update({ failures, running: { ...running, [nodeId]: running[nodeId].filter((other) => other !== name) } });
+    this.update({ failures, running: { ...running, [nodeId]: running[nodeId].filter((other) => other !== container) } });
   };
 
   readonly dismiss = (key: string): void => {
